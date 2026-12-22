@@ -70,6 +70,19 @@ public sealed class Plugin : IDalamudPlugin
             System.Linq.Enumerable.Where(Data.GetExcelSheet<Lumina.Excel.Sheets.Action>(), a => a.ActionCategory.RowId == 9),
             a => a.RowId));
 
+        LogReader.GcdActions = () =>
+        {
+            var map = new Dictionary<uint, (float CastSec, float RecastSec)>();
+            foreach (var a in Data.GetExcelSheet<Lumina.Excel.Sheets.Action>())
+            {
+                if (a.CooldownGroup == 58 && a.Recast100ms > 0)
+                    map[a.RowId] = (a.Cast100ms / 10f, a.Recast100ms / 10f);
+                else if (a.AdditionalCooldownGroup == 58)
+                    map[a.RowId] = (a.Cast100ms / 10f, 2.5f);
+            }
+            return map;
+        };
+
         ShieldStatus.Source = () => System.Linq.Enumerable.Select(
             Data.GetExcelSheet<Lumina.Excel.Sheets.Status>(),
             s => (s.RowId, s.Name.ExtractText(), s.Description.ExtractText()));

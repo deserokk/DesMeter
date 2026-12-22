@@ -43,6 +43,8 @@ internal sealed class FightAbilities
     public readonly Dictionary<string, List<AbilityLine>> Taken = new(StringComparer.Ordinal);
     public Dictionary<string, RdpsSummary> Rdps = new(StringComparer.Ordinal);
 
+    public Dictionary<string, double> GcdUptime = new(StringComparer.Ordinal);
+
     public double Seconds;
 
     public string? Problem;
@@ -60,6 +62,21 @@ internal static class LogReader
     internal static Func<HashSet<uint>>? LimitBreaks;
 
     private static HashSet<uint>? limitBreaks;
+
+    internal static Func<Dictionary<uint, (float CastSec, float RecastSec)>>? GcdActions;
+
+    private static Dictionary<uint, (float CastSec, float RecastSec)>? gcdActions;
+
+    private static bool TryGetGcd(string idHex, out (float CastSec, float RecastSec) info)
+    {
+        gcdActions ??= GcdActions?.Invoke() ?? new Dictionary<uint, (float, float)>();
+        if (uint.TryParse(idHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id)
+            && gcdActions.TryGetValue(id, out info))
+            return true;
+
+        info = default;
+        return false;
+    }
 
     private static bool IsLimitBreak(string idHex)
     {
@@ -91,12 +108,13 @@ internal static class LogReader
                 foreach (var r in fight.Rows)
                 {
                     var key = r.Name == "YOU" && localName.Length > 0 ? localName : r.Name;
-                    if (abilities.Rdps.TryGetValue(key, out var summary) && summary.RdpsDamage > 0)
+                    if (abilities.Rdps.TryGetValue(key, out var summary))
                     {
+                        var delta = summary.BuffsGiven - summary.BuffsReceived;
                         updated.Add(r with
                         {
-                            RdpsDamage = summary.RdpsDamage,
-                            Rdps = summary.RdpsDamage / seconds,
+                            RdpsDamage = Math.Max(0, r.Damage + delta),
+                            Rdps = Math.Max(0, r.Dps + (delta / seconds)),
                         });
                     }
                     else
@@ -329,6 +347,9 @@ internal static class LogReader
         var targetDebuffs = new Dictionary<string, List<TimedBuff>>(StringComparer.Ordinal);
         var selfGuarantee = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
+        var gcdCasts = new Dictionary<string, List<(DateTime At, float CastSec, float RecastSec)>>(StringComparer.Ordinal);
+        var partyEnemyHits = new List<DateTime>();
+
         List<ActiveBuff>? SnapshotExternalBuffs(string attackerId, string attackerName, string targetId, DateTime at)
         {
             List<ActiveBuff>? list = null;
@@ -438,6 +459,8 @@ internal static class LogReader
         string? raw;
         var count = 0;
 
+        var isDummy = fight.Title.Contains("Striking Dummy", StringComparison.OrdinalIgnoreCase);
+
         while ((raw = reader.ReadLine()) != null)
         {
             if ((++count & 0x3FFF) == 0) cancel.ThrowIfCancellationRequested();
@@ -513,8 +536,18 @@ internal static class LogReader
                     if (!used.TryGetValue(source, out var mine)) used[source] = mine = new HashSet<string>(StringComparer.Ordinal);
                     mine.Add(f[5]);
 
-                    if (KardiaTriggers.Contains(f[5]) && f[45] is "0" or "00")
-                        kardiaCasts.Add(new KardiaCast { Source = source, At = at });
+                    if (f[45] is "0" or "00")
+                    {
+                        if (KardiaTriggers.Contains(f[5]))
+                            kardiaCasts.Add(new KardiaCast { Source = source, At = at });
+
+                        if (source != "Limit Break" && TryGetGcd(f[4], out var gcdInfo))
+                        {
+                            if (!gcdCasts.TryGetValue(source, out var gList))
+                                gcdCasts[source] = gList = new List<(DateTime, float, float)>();
+                            gList.Add((at, gcdInfo.CastSec, gcdInfo.RecastSec));
+                        }
+                    }
                 }
 
                 var sawDamage = false;
@@ -554,7 +587,27 @@ internal static class LogReader
                                     || (hasSelf is not null && hasSelf.Overlaps(RdpsBuffs.GuaranteedDhSelfStatus));
                                 pend.ExternalBuffs = SnapshotExternalBuffs(f[2], source, target, at);
                             }
-                            Hold(target, seq, pend);
+
+                            if (isDummy)
+                            {
+
+                                var line = pend.Line;
+                                line.Hits++;
+                                if (pend.Crit) line.Crits++;
+                                if (pend.DirectHit) line.DirectHits++;
+                                line.Raw += pend.Amount;
+                                line.Direct += pend.Amount;
+                                if (pend.Amount > line.MaxHit) line.MaxHit = pend.Amount;
+                                first ??= at;
+                                last = at;
+                                partyEnemyHits.Add(at);
+                                if (pend.Attacker.Length > 0)
+                                    rdps.RecordHit(pend.Attacker, pend.Amount, pend.Crit, pend.DirectHit, pend.GuaranteedCrit, pend.GuaranteedDh, pend.ExternalBuffs);
+                            }
+                            else
+                            {
+                                Hold(target, seq, pend);
+                            }
                         }
                         else if (onPlayer)
                         {
@@ -641,6 +694,7 @@ internal static class LogReader
 
                             first ??= hit.At;
                             last = confirmed;
+                            partyEnemyHits.Add(hit.At);
                             if (hit.Attacker.Length > 0)
                                 rdps.RecordHit(hit.Attacker, hit.Amount, hit.Crit, hit.DirectHit, hit.GuaranteedCrit, hit.GuaranteedDh, hit.ExternalBuffs);
                         }
@@ -1040,6 +1094,8 @@ internal static class LogReader
                 list.Sort((a, b) => b.Amount.CompareTo(a.Amount));
 
         result.Rdps = rdps.Compute(result.Damage);
+        if (first is { } fStart && result.Seconds > 0)
+            result.GcdUptime = ComputeGcdUptime(gcdCasts, partyEnemyHits, fStart, last);
 
         if (recorded.Count > 0 || fight.RecordingFile.Length > 0)
             result.Recording = $"recording: {recorded.Count} readings, {recordingRises} rises the log hadn't shown yet, {ownerOf.Count} owners known";
@@ -1180,6 +1236,126 @@ internal static class LogReader
         }
 
         return damage;
+    }
+
+    private static Dictionary<string, double> ComputeGcdUptime(
+        Dictionary<string, List<(DateTime At, float CastSec, float RecastSec)>> gcdCasts,
+        List<DateTime> partyEnemyHits,
+        DateTime fightStart,
+        DateTime fightEnd)
+    {
+        var result = new Dictionary<string, double>(StringComparer.Ordinal);
+
+        DateTime? firstGcd = null;
+        DateTime? lastGcdEnd = null;
+        foreach (var casts in gcdCasts.Values)
+        {
+            foreach (var c in casts)
+            {
+                if (firstGcd is null || c.At < firstGcd.Value) firstGcd = c.At;
+                var end = c.At.AddSeconds(Math.Max(c.CastSec, c.RecastSec));
+                if (lastGcdEnd is null || end > lastGcdEnd.Value) lastGcdEnd = end;
+            }
+        }
+
+        if (firstGcd is { } fg && fg > fightStart) fightStart = fg;
+        if (lastGcdEnd is { } lg && lg < fightEnd) fightEnd = lg;
+
+        var totalSec = (fightEnd - fightStart).TotalSeconds;
+        if (totalSec <= 1.0) return result;
+
+        var downtime = new List<(DateTime Start, DateTime End)>();
+        var downSec = 0d;
+        if (partyEnemyHits.Count > 1)
+        {
+            partyEnemyHits.Sort();
+            for (var i = 1; i < partyEnemyHits.Count; i++)
+            {
+                var gap = (partyEnemyHits[i] - partyEnemyHits[i - 1]).TotalSeconds;
+                if (gap > 5.0)
+                {
+                    var dStart = partyEnemyHits[i - 1].AddSeconds(2.5);
+                    var dEnd = partyEnemyHits[i];
+                    if (dEnd > dStart)
+                    {
+                        downtime.Add((dStart, dEnd));
+                        downSec += (dEnd - dStart).TotalSeconds;
+                    }
+                }
+            }
+        }
+
+        var targetableSec = Math.Max(1.0, totalSec - downSec);
+
+        foreach (var (player, casts) in gcdCasts)
+        {
+            if (casts.Count == 0) continue;
+            casts.Sort((a, b) => a.At.CompareTo(b.At));
+
+            var samples = new List<double>();
+            for (var i = 1; i < casts.Count; i++)
+            {
+                if (casts[i - 1].RecastSec < 2.4f || casts[i - 1].CastSec > 2.55f) continue;
+                var dt = (casts[i].At - casts[i - 1].At).TotalSeconds;
+                if (dt is >= 1.85 and <= 2.65) samples.Add(dt);
+            }
+
+            var baseGcd = 2.50;
+            if (samples.Count >= 5)
+            {
+                samples.Sort();
+                baseGcd = Math.Clamp(samples[samples.Count / 4], 1.90, 2.50);
+            }
+            var haste = baseGcd / 2.50;
+
+            var spans = new List<(DateTime Start, DateTime End)>(casts.Count);
+            foreach (var c in casts)
+            {
+                var rawDur = Math.Max(c.CastSec, c.RecastSec);
+                var dur = c.RecastSec >= 2.0f ? rawDur * haste : rawDur;
+                var a = c.At < fightStart ? fightStart : c.At;
+                var b = c.At.AddSeconds(dur);
+                if (b > fightEnd) b = fightEnd;
+                if (b > a) spans.Add((a, b));
+            }
+
+            if (spans.Count == 0) continue;
+
+            var activeSec = 0d;
+            var curS = spans[0].Start;
+            var curE = spans[0].End;
+
+            void AddSpan(DateTime s0, DateTime e0)
+            {
+                var len = (e0 - s0).TotalSeconds;
+                foreach (var (ds, de) in downtime)
+                {
+                    var ovS = s0 > ds ? s0 : ds;
+                    var ovE = e0 < de ? e0 : de;
+                    if (ovE > ovS) len -= (ovE - ovS).TotalSeconds;
+                }
+                if (len > 0) activeSec += len;
+            }
+
+            for (var i = 1; i < spans.Count; i++)
+            {
+                if (spans[i].Start <= curE)
+                {
+                    if (spans[i].End > curE) curE = spans[i].End;
+                }
+                else
+                {
+                    AddSpan(curS, curE);
+                    curS = spans[i].Start;
+                    curE = spans[i].End;
+                }
+            }
+            AddSpan(curS, curE);
+
+            result[player] = Math.Clamp(activeSec / targetableSec * 100.0, 0.0, 100.0);
+        }
+
+        return result;
     }
 
     private static long ParseHex(ReadOnlySpan<char> s)

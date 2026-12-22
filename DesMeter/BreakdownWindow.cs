@@ -315,9 +315,8 @@ internal sealed class BreakdownWindow : Window, IDisposable
         if (view == View.Rdps)
         {
             if (this.abilities is { IsCompletedSuccessfully: true } t
-                && t.Result.Rdps.TryGetValue(this.Display(row.Name), out var s)
-                && s.RdpsDamage > 0)
-                return s.RdpsDamage;
+                && t.Result.Rdps.TryGetValue(this.Display(row.Name), out var s))
+                return Math.Max(0, row.Damage + s.BuffsGiven - s.BuffsReceived);
             return row.Damage;
         }
 
@@ -359,37 +358,9 @@ internal sealed class BreakdownWindow : Window, IDisposable
             return;
         }
 
-        Chrome.BeginCard();
-        Chrome.SectionLabel("Summary");
+        this.DrawSummaryCard(snap, row);
 
-        ImGui.SameLine(0f, 10f * Chrome.Scale);
-        using (Chrome.PushLabelFont())
-            ImGui.TextColored(Neon.Dim, "(Figures may differ slightly from FFLogs)");
-
-        ImGui.Dummy(new Vector2(0f, 4f * Chrome.Scale));
-
-        if (ImGui.BeginTable("##stats", 4, ImGuiTableFlags.SizingStretchSame))
-        {
-            this.Stat("Damage", Format.Short(row.Damage));
-            this.Stat("DPS", Format.Short(row.Dps));
-            this.Stat("Share", $"{row.DamagePct:N1}%");
-            this.Stat("Deaths", row.Deaths.ToString());
-
-            this.Stat("Healing", Format.Short(row.Healed));
-            this.Stat("HPS", Format.Short(row.Hps));
-            this.Stat("Overheal", $"{row.OverHealPct:N0}%");
-            this.Stat("Taken", Format.Short(row.DamageTaken));
-
-            this.Stat("Crit", $"{row.CritPct:N1}%");
-            this.Stat("Direct hit", $"{row.DirectHitPct:N1}%");
-            this.Stat("Healing taken", Format.Short(row.HealsTaken));
-            this.Stat("Biggest", Biggest(row.MaxHit));
-
-            ImGui.EndTable();
-        }
-        Chrome.EndCard();
-
-        this.DrawRdpsCard(row);
+        this.DrawBuffContributionsCard(row);
 
         Chrome.BeginCard();
         this.DrawPies(snap, row.Name);
@@ -411,7 +382,220 @@ internal sealed class BreakdownWindow : Window, IDisposable
         Chrome.EndCard();
     }
 
-    private void DrawRdpsCard(MeterRow row)
+    private void DrawSummaryCard(Snapshot snap, MeterRow row)
+    {
+        var s = Chrome.Scale;
+        var dl = ImGui.GetWindowDrawList();
+        var dispName = this.Display(row.Name);
+        var jobCol = this.ColourOf(row);
+
+        FightAbilities? fight = this.abilities is { IsCompletedSuccessfully: true } t && t.Result.Problem is null
+            ? t.Result
+            : null;
+
+        RdpsSummary? rdps = null;
+        if (fight is not null) fight.Rdps.TryGetValue(dispName, out rdps);
+
+        double? gcdUptime = null;
+        if (fight is not null && fight.GcdUptime.TryGetValue(dispName, out var upVal))
+            gcdUptime = upVal;
+
+        var seconds = fight is not null && fight.Seconds > 0 ? fight.Seconds : Math.Max(1.0, snap.DurationSeconds);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Summary");
+        ImGui.SameLine(0f, 10f * s);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, "(Figures may differ slightly from FFLogs)");
+
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+
+        var innerW = Chrome.CardInnerWidth;
+        var gap = 10f * s;
+        var tileW = (innerW - gap * 3f) / 4f;
+        var tileH = 74f * s;
+        var rowOrigin = ImGui.GetCursorScreenPos();
+
+        var t0 = rowOrigin;
+        DrawHeroTile(dl, t0, tileW, tileH, jobCol,
+                     "DPS", Format.Short(row.Dps), Neon.Body,
+                     $"{Format.Short(row.Damage)}  ·  {row.DamagePct:N1}% share");
+
+        var t1 = new Vector2(t0.X + tileW + gap, rowOrigin.Y);
+        var rdpsRate = rdps is not null
+            ? Math.Max(0, row.Dps + ((rdps.BuffsGiven - rdps.BuffsReceived) / seconds))
+            : (double?)null;
+        var rdpsValue = rdpsRate is { } rr ? Format.Short(rr) : "-";
+        var rdpsSub = rdps is null
+            ? "Calculating..."
+            : rdps.BuffsGiven > 0 && rdps.BuffsReceived > 0
+                ? $"+{Format.Short(rdps.BuffsGiven)}  /  -{Format.Short(rdps.BuffsReceived)}"
+                : rdps.BuffsGiven > 0
+                    ? $"+{Format.Short(rdps.BuffsGiven)} given"
+                    : rdps.BuffsReceived > 0
+                        ? $"-{Format.Short(rdps.BuffsReceived)} received"
+                        : "No external buffs";
+        DrawHeroTile(dl, t1, tileW, tileH, Neon.Accent,
+                     "rDPS", rdpsValue, Neon.Accent,
+                     rdpsSub, badge: "BETA", badgeCol: Neon.Amber,
+                     subCol: rdps is { BuffsGiven: > 0 } && rdps.BuffsReceived <= 0 ? Neon.Green : Neon.Dim);
+        if (ImGui.IsMouseHoveringRect(t1, t1 + new Vector2(tileW, tileH)))
+            ImGui.SetTooltip("Beta: Might be slightly different from FFLogs.");
+
+        var t2 = new Vector2(t1.X + tileW + gap, rowOrigin.Y);
+        var upCol = gcdUptime is null ? Neon.Dim
+                  : gcdUptime.Value >= 95.0 ? Neon.Green
+                  : gcdUptime.Value >= 85.0 ? Neon.Amber
+                  : Neon.Red;
+        var upText = gcdUptime is { } u ? $"{u:N1}%" : "-";
+        var upSub = gcdUptime is null ? "Requires fight log" : "Targetable GCD roll";
+        DrawHeroTile(dl, t2, tileW, tileH, upCol,
+                     "GCD Uptime", upText, upCol,
+                     upSub, progress: gcdUptime is { } p ? (float)(p / 100.0) : null);
+
+        var t3 = new Vector2(t2.X + tileW + gap, rowOrigin.Y);
+        var isHealerLike = row.Hps > row.Dps * 0.35 && row.Healed > 0;
+        var t3TopCol = row.Deaths > 0 ? Neon.Red : isHealerLike ? Neon.Green : Neon.EdgeStrong;
+        var t3Label = isHealerLike ? "Healing" : "Survival";
+        var t3Val = isHealerLike
+            ? $"{Format.Short(row.Hps)} HPS"
+            : row.Deaths == 0 ? "0 Deaths" : row.Deaths == 1 ? "1 Death" : $"{row.Deaths} Deaths";
+        var t3ValCol = isHealerLike ? Neon.Body : (row.Deaths == 0 ? Neon.Green : Neon.Red);
+        var t3Sub = row.Healed > 0
+            ? $"{Format.Short(row.Healed)} heal  ·  {row.OverHealPct:N0}% OH"
+            : $"{Format.Short(row.DamageTaken)} dmg taken";
+        DrawHeroTile(dl, t3, tileW, tileH, t3TopCol,
+                     t3Label, t3Val, t3ValCol, t3Sub);
+
+        ImGui.Dummy(new Vector2(innerW, tileH));
+        ImGui.Dummy(new Vector2(0f, 8f * s));
+
+        var ruleAt = ImGui.GetCursorScreenPos();
+        Chrome.Rule(ruleAt, innerW);
+        ImGui.Dummy(new Vector2(0f, 8f * s));
+
+        var stripOrigin = ImGui.GetCursorScreenPos();
+        var stripH = 38f * s;
+
+        DrawMiniBarStat(dl, stripOrigin, tileW, "CRIT", $"{row.CritPct:N1}%",
+                        Math.Clamp((float)(row.CritPct / 100.0), 0f, 1f), Neon.Accent);
+
+        DrawMiniBarStat(dl, new Vector2(stripOrigin.X + tileW + gap, stripOrigin.Y), tileW,
+                        "DIRECT HIT", $"{row.DirectHitPct:N1}%",
+                        Math.Clamp((float)(row.DirectHitPct / 100.0), 0f, 1f), Neon.Blue);
+
+        var c3 = new Vector2(stripOrigin.X + (tileW + gap) * 2f, stripOrigin.Y);
+        using (Chrome.PushLabelFont())
+            Chrome.TrackedCaps(c3, "TAKEN / HEALS IN", Neon.Dim, tracking: 0.08f);
+        var c3Y = c3.Y + 15f * s;
+        var takenLine = $"{Format.Short(row.DamageTaken)} dmg  ·  {Format.Short(row.HealsTaken)} heal";
+        Chrome.TextAt(new Vector2(c3.X, c3Y), Chrome.Fit(takenLine, tileW), Neon.Body);
+
+        var c4 = new Vector2(stripOrigin.X + (tileW + gap) * 3f, stripOrigin.Y);
+        using (Chrome.PushLabelFont())
+            Chrome.TrackedCaps(c4, "BIGGEST HIT", Neon.Dim, tracking: 0.08f);
+        var c4Y = c4.Y + 14f * s;
+        if (string.IsNullOrEmpty(row.MaxHit))
+        {
+            Chrome.TextAt(new Vector2(c4.X, c4Y), "-", Neon.Dim);
+        }
+        else
+        {
+            var (hitName, hitAmtText) = Abilities.Split(row.MaxHit);
+            var amtFormatted = double.TryParse(hitAmtText, System.Globalization.NumberStyles.Float,
+                                               System.Globalization.CultureInfo.InvariantCulture, out var amtVal)
+                ? Format.Short(amtVal)
+                : hitAmtText;
+            var iconSize = 20f * s;
+            var drawn = Abilities.Icon(dl, new Vector2(c4.X, c4Y), iconSize, hitName);
+            var textX = c4.X + (drawn > 0f ? drawn + 6f * s : 0f);
+            var textY = c4Y + (iconSize - ImGui.GetTextLineHeight()) * 0.5f;
+            var bigText = string.IsNullOrEmpty(amtFormatted) ? hitName : $"{amtFormatted} {hitName}";
+            Chrome.TextAt(new Vector2(textX, textY), Chrome.Fit(bigText, MathF.Max(20f, tileW - (textX - c4.X))), Neon.Body);
+        }
+
+        ImGui.Dummy(new Vector2(innerW, stripH));
+        Chrome.EndCard();
+    }
+
+    private static void DrawHeroTile(
+        ImDrawListPtr dl, Vector2 min, float width, float height, Vector4 topBarCol,
+        string label, string value, Vector4 valueCol, string subline,
+        string? badge = null, Vector4? badgeCol = null, Vector4? subCol = null, float? progress = null)
+    {
+        var s = Chrome.Scale;
+        var max = new Vector2(min.X + width, min.Y + height);
+        var rounding = 8f * s;
+        var padX = 10f * s;
+
+        dl.AddRectFilled(min, max, Neon.U(Neon.Bezel), rounding);
+        dl.AddRect(min, max, Neon.U(Neon.Edge), rounding, ImDrawFlags.None, MathF.Max(1f, s));
+
+        var barInset = 10f * s;
+        dl.AddRectFilled(
+            new Vector2(min.X + barInset, min.Y + 1f),
+            new Vector2(max.X - barInset, min.Y + 3f * s),
+            Neon.U(topBarCol with { W = 0.85f }), 999f);
+
+        using (Chrome.PushLabelFont())
+        {
+            Chrome.TrackedCaps(new Vector2(min.X + padX, min.Y + 9f * s), label, Neon.Dim, tracking: 0.08f);
+
+            if (!string.IsNullOrEmpty(badge))
+            {
+                var bc = badgeCol ?? Neon.Amber;
+                var bSize = ImGui.CalcTextSize(badge);
+                var bPadX = 5f * s;
+                var bPadY = 1.5f * s;
+                var bMin = new Vector2(max.X - padX - bSize.X - bPadX * 2f, min.Y + 7.5f * s);
+                var bMax = new Vector2(max.X - padX, bMin.Y + bSize.Y + bPadY * 2f);
+                dl.AddRectFilled(bMin, bMax, Neon.U(bc with { W = 0.14f }), 3f * s);
+                dl.AddRect(bMin, bMax, Neon.U(bc with { W = 0.70f }), 3f * s, ImDrawFlags.None, MathF.Max(1f, s));
+                dl.AddText(new Vector2(bMin.X + bPadX, bMin.Y + bPadY), Neon.U(bc), badge);
+            }
+        }
+
+        using (Chrome.PushTitleFont())
+        {
+            var fitted = Chrome.Fit(value, width - padX * 2f);
+            dl.AddText(new Vector2(min.X + padX, min.Y + 26f * s), Neon.U(valueCol), fitted);
+        }
+
+        using (Chrome.PushLabelFont())
+        {
+            var fitted = Chrome.Fit(subline, width - padX * 2f);
+            dl.AddText(new Vector2(min.X + padX, min.Y + 49f * s), Neon.U(subCol ?? Neon.Dim), fitted);
+        }
+
+        if (progress is { } frac)
+        {
+            var trackMin = new Vector2(min.X + padX, max.Y - 6f * s);
+            var trackMax = new Vector2(max.X - padX, max.Y - 3f * s);
+            dl.AddRectFilled(trackMin, trackMax, Neon.U(Neon.Well), 999f);
+            var fillW = (trackMax.X - trackMin.X) * Math.Clamp(frac, 0f, 1f);
+            if (fillW > 1f)
+                dl.AddRectFilled(trackMin, new Vector2(trackMin.X + fillW, trackMax.Y), Neon.U(topBarCol), 999f);
+        }
+    }
+
+    private static void DrawMiniBarStat(ImDrawListPtr dl, Vector2 origin, float width, string label, string value, float frac, Vector4 barCol)
+    {
+        var s = Chrome.Scale;
+        using (Chrome.PushLabelFont())
+            Chrome.TrackedCaps(origin, label, Neon.Dim, tracking: 0.08f);
+
+        var valW = ImGui.CalcTextSize(value).X;
+        Chrome.TextAt(new Vector2(origin.X + width - valW, origin.Y - 1f * s), value, Neon.Body);
+
+        var barY = origin.Y + 19f * s;
+        var barH = 5f * s;
+        dl.AddRectFilled(new Vector2(origin.X, barY), new Vector2(origin.X + width, barY + barH), Neon.U(Neon.Well), 999f);
+        var fillW = width * Math.Clamp(frac, 0f, 1f);
+        if (fillW > 1f)
+            dl.AddRectFilled(new Vector2(origin.X, barY), new Vector2(origin.X + fillW, barY + barH), Neon.U(barCol with { W = 0.85f }), 999f);
+    }
+
+    private void DrawBuffContributionsCard(MeterRow row)
     {
         if (this.abilities is null || !this.abilities.IsCompletedSuccessfully) return;
 
@@ -419,62 +603,44 @@ internal sealed class BreakdownWindow : Window, IDisposable
         if (fight.Problem is not null || fight.Seconds <= 0) return;
 
         var name = this.Display(row.Name);
-        if (!fight.Rdps.TryGetValue(name, out var rdps)) return;
+        if (!fight.Rdps.TryGetValue(name, out var rdps) || rdps.ByBuffGiven.Count == 0) return;
 
         var seconds = Math.Max(1.0, fight.Seconds);
 
         Chrome.BeginCard();
-        Chrome.SectionLabel("rDPS");
-
+        Chrome.SectionLabel("Buff Contributions Given");
         ImGui.SameLine(0f, 10f * Chrome.Scale);
         using (Chrome.PushLabelFont())
             ImGui.TextColored(Neon.Amber, "Beta: Might be slightly different from FFLogs");
+        ImGui.Spacing();
 
-        ImGui.Dummy(new Vector2(0f, 4f * Chrome.Scale));
+        var ordered = new List<KeyValuePair<string, double>>(rdps.ByBuffGiven);
+        ordered.Sort((a, b) => b.Value.CompareTo(a.Value));
 
-        if (ImGui.BeginTable("##rdps_stats", 4, ImGuiTableFlags.SizingStretchSame))
+        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
+        if (ImGui.BeginTable("##rdps_buffs", 4, flags))
         {
-            this.Stat("rDPS", Format.Short(rdps.RdpsDamage / seconds));
-            this.Stat("rDPS Total", Format.Short(rdps.RdpsDamage));
-            this.Stat("Buffs Given", rdps.BuffsGiven > 0 ? $"+{Format.Short(rdps.BuffsGiven)}" : "-");
-            this.Stat("Buffs Received", rdps.BuffsReceived > 0 ? $"-{Format.Short(rdps.BuffsReceived)}" : "-");
-            ImGui.EndTable();
-        }
+            var ts = Chrome.TextScale;
+            ImGui.TableSetupColumn("Buff", ImGuiTableColumnFlags.WidthStretch, 1.5f);
+            ImGui.TableSetupColumn("Damage Added", ImGuiTableColumnFlags.WidthFixed, 110f * ts);
+            ImGui.TableSetupColumn("rDPS Added", ImGuiTableColumnFlags.WidthFixed, 96f * ts);
+            ImGui.TableSetupColumn("Share", ImGuiTableColumnFlags.WidthFixed, 68f * ts);
+            ImGui.TableHeadersRow();
 
-        if (rdps.ByBuffGiven.Count > 0)
-        {
-            ImGui.Dummy(new Vector2(0f, 6f * Chrome.Scale));
-            Chrome.SectionLabel("Buff Contributions Given");
-            ImGui.Spacing();
-
-            var ordered = new List<KeyValuePair<string, double>>(rdps.ByBuffGiven);
-            ordered.Sort((a, b) => b.Value.CompareTo(a.Value));
-
-            const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
-            if (ImGui.BeginTable("##rdps_buffs", 4, flags))
+            foreach (var (buffName, dmg) in ordered)
             {
-                var ts = Chrome.TextScale;
-                ImGui.TableSetupColumn("Buff", ImGuiTableColumnFlags.WidthStretch, 1.5f);
-                ImGui.TableSetupColumn("Damage Added", ImGuiTableColumnFlags.WidthFixed, 110f * ts);
-                ImGui.TableSetupColumn("rDPS Added", ImGuiTableColumnFlags.WidthFixed, 96f * ts);
-                ImGui.TableSetupColumn("Share", ImGuiTableColumnFlags.WidthFixed, 68f * ts);
-                ImGui.TableHeadersRow();
-
-                foreach (var (buffName, dmg) in ordered)
-                {
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(buffName);
-                    ImGui.TableNextColumn();
-                    RightAligned(Short(dmg));
-                    ImGui.TableNextColumn();
-                    RightAligned($"{dmg / seconds:N1}");
-                    ImGui.TableNextColumn();
-                    RightAligned(rdps.BuffsGiven > 0 ? $"{dmg / rdps.BuffsGiven * 100:N1}%" : "-");
-                }
-
-                ImGui.EndTable();
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(buffName);
+                ImGui.TableNextColumn();
+                RightAligned(Short(dmg));
+                ImGui.TableNextColumn();
+                RightAligned($"{dmg / seconds:N1}");
+                ImGui.TableNextColumn();
+                RightAligned(rdps.BuffsGiven > 0 ? $"{dmg / rdps.BuffsGiven * 100:N1}%" : "-");
             }
+
+            ImGui.EndTable();
         }
 
         Chrome.EndCard();
@@ -517,18 +683,24 @@ internal sealed class BreakdownWindow : Window, IDisposable
         foreach (var r in snap.Rows)
         {
             var disp = this.Display(r.Name);
-            var sum = fight.Rdps.TryGetValue(disp, out var found)
-                ? found
-                : new RdpsSummary { RawDamage = r.Damage };
-            entries.Add((r, sum));
-            totalRdps += Math.Max(0, sum.RdpsDamage);
-            biggest = Math.Max(biggest, sum.RdpsDamage);
+            var found = fight.Rdps.TryGetValue(disp, out var s0) ? s0 : null;
+            var delta = found is not null ? found.BuffsGiven - found.BuffsReceived : 0;
+            var anchored = new RdpsSummary
+            {
+                RawDamage = r.Damage,
+                BuffsGiven = found?.BuffsGiven ?? 0,
+                BuffsReceived = found?.BuffsReceived ?? 0,
+            };
+            entries.Add((r, anchored));
+            var eff = Math.Max(0, r.Damage + delta);
+            totalRdps += eff;
+            biggest = Math.Max(biggest, eff);
         }
 
         entries.Sort((a, b) => b.Summary.RdpsDamage.CompareTo(a.Summary.RdpsDamage));
 
         const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
-        if (!ImGui.BeginTable("##party_rdps", 6, flags)) return;
+        if (!ImGui.BeginTable("##party_rdps", 7, flags)) return;
 
         var ts = Chrome.TextScale;
         var s = Chrome.Scale;
@@ -537,6 +709,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         ImGui.TableSetupColumn("Raw DPS", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
         ImGui.TableSetupColumn("Given", ImGuiTableColumnFlags.WidthFixed, 78f * ts);
         ImGui.TableSetupColumn("Received", ImGuiTableColumnFlags.WidthFixed, 78f * ts);
+        ImGui.TableSetupColumn("Uptime", ImGuiTableColumnFlags.WidthFixed, 62f * ts);
         ImGui.TableSetupColumn("Share", ImGuiTableColumnFlags.WidthFixed, 60f * ts);
         ImGui.TableHeadersRow();
 
@@ -597,6 +770,10 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 ImGui.PopStyleColor();
             }
             else RightAligned("-");
+
+            ImGui.TableNextColumn();
+            var dispName = this.Display(r.Name);
+            RightAligned(fight.GcdUptime.TryGetValue(dispName, out var upPct) ? $"{upPct:N1}%" : "-");
 
             ImGui.TableNextColumn();
             RightAligned(totalRdps > 0 ? $"{sum.RdpsDamage / totalRdps * 100:N1}%" : "-");
@@ -1023,37 +1200,6 @@ internal sealed class BreakdownWindow : Window, IDisposable
             this.colours[row.Name] = colour = Teams.Colour(row, this.snapshot?.TeamMode ?? 0, teams);
 
         return colour;
-    }
-
-    private void Stat(string label, string value)
-    {
-        ImGui.TableNextColumn();
-
-        var s = Chrome.Scale;
-        var at = ImGui.GetCursorScreenPos();
-        var width = ImGui.GetContentRegionAvail().X;
-        var bodyHeight = ImGui.GetTextLineHeight();
-
-        float valueHeight;
-        using (Chrome.PushTitleFont()) valueHeight = ImGui.GetTextLineHeight();
-
-        Chrome.TextAt(new Vector2(at.X, at.Y + (valueHeight - bodyHeight) * 0.5f), label, Neon.Dim);
-        var gap = ImGui.CalcTextSize(label).X + 8f * s;
-
-        using (Chrome.PushTitleFont())
-            Chrome.TextAt(new Vector2(at.X + gap, at.Y), Chrome.Fit(value, MathF.Max(20f, width - gap - 8f * s)), Neon.Body);
-
-        ImGui.Dummy(new Vector2(width, valueHeight + 6f * s));
-    }
-
-    private static string Biggest(string maxHit)
-    {
-        if (string.IsNullOrEmpty(maxHit)) return "-";
-
-        var (name, amount) = Abilities.Split(maxHit);
-        return double.TryParse(amount, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v)
-            ? $"{Format.Short(v)} {name}"
-            : maxHit;
     }
 
     public void Dispose()
