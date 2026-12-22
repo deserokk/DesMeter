@@ -60,6 +60,7 @@ internal sealed class MeterWindow : Window
     internal Action<Snapshot, string>? OpenBreakdown { get; set; }
 
     private DateTime armedUntil = DateTime.MinValue;
+    private DateTime copiedRepoUntil = DateTime.MinValue;
 
     private static readonly Vector4 Glass = new(0.05f, 0.06f, 0.09f, 0.78f);
     private static readonly Vector4 Edge = new(1f, 1f, 1f, 0.10f);
@@ -130,6 +131,8 @@ internal sealed class MeterWindow : Window
         && !Plugin.Condition[ConditionFlag.BetweenAreas51]
 
         && !Plugin.Condition[ConditionFlag.OccupiedInCutSceneEvent]
+        && !Plugin.Condition[ConditionFlag.OccupiedInEvent]
+        && !Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene78];
 
@@ -268,8 +271,29 @@ internal sealed class MeterWindow : Window
     {
         if (this.link.Connected) return;
 
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + TextInset);
-        ImGui.TextColored(Dim, this.link.Trouble ?? "Connecting to IINACT...");
+        var pad = TextInset;
+        var avail = ImGui.GetContentRegionAvail().X - (pad * 2f);
+        if (avail <= 20f) return;
+
+        ImGui.Dummy(new Vector2(0f, 4f));
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + avail);
+        ImGui.TextColored(new Vector4(1f, 0.78f, 0.28f, 0.95f), this.link.Trouble ?? "Connecting to IINACT...");
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+        ImGui.TextColored(Dim, "DesMeter requires IINACT. Add its repo in Dalamud Settings -> Experimental.");
+        ImGui.PopTextWrapPos();
+
+        ImGui.Dummy(new Vector2(0f, 4f));
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+        var copied = DateTime.UtcNow < this.copiedRepoUntil;
+        if (ImGui.SmallButton(copied ? "Copied IINACT repo URL" : "Copy IINACT repo URL"))
+        {
+            ImGui.SetClipboardText(IinactLink.RepoUrl);
+            this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip($"{IinactLink.RepoUrl}\nPaste into Custom Plugin Repositories in Dalamud Settings.");
     }
 
     internal void ResetView()
@@ -338,6 +362,8 @@ internal sealed class MeterWindow : Window
         if (io.KeyCtrl)
         {
             this.IsOpen = false;
+            this.Settings.Visible = false;
+            this.config.Save();
             return;
         }
 
@@ -751,12 +777,12 @@ internal sealed class MeterWindow : Window
 
         var cog = lineHeight * IconScale;
 
-        var foldAt = new Vector2(origin.X + avail - cog - TextInset,
-                                 textAt.Y + ((lineHeight - cog) * 0.5f));
-
+        var closeAt = new Vector2(origin.X + avail - cog - TextInset,
+                                  textAt.Y + ((lineHeight - cog) * 0.5f));
+        var foldAt = closeAt with { X = closeAt.X - cog - 4f };
         var cogAt = foldAt with { X = foldAt.X - cog - 4f };
 
-        var textWidth = avail - (cog * 6f) - 20f - (TextInset * 2f) - CaptionGap;
+        var textWidth = avail - (cog * 6f) - 24f - (TextInset * 2f) - CaptionGap;
 
         var rightWidth = ImGui.CalcTextSize(right).X * CaptionScale;
 
@@ -765,6 +791,14 @@ internal sealed class MeterWindow : Window
 
         Shadow(textAt with { X = textAt.X + TextInset }, ImGui.GetColorU32(ImGuiCol.Text),
                Fit(left, textWidth - rightWidth - CaptionGap));
+
+        if (IconButton("##close", closeAt, cog, FontAwesomeIcon.Times,
+                       "Hide window (/desmeter to reopen)", Dim with { W = 0.55f }))
+        {
+            this.IsOpen = false;
+            this.Settings.Visible = false;
+            this.config.Save();
+        }
 
         if (IconButton("##cog", cogAt, cog, FontAwesomeIcon.Cog, "Options", Dim with { W = 0.55f }))
         {
@@ -903,13 +937,13 @@ internal sealed class MeterWindow : Window
     private void DrawRow(Rendered entry, double max, float width, float rowHeight)
     {
         var row = entry.Row;
-        var total = this.Settings.Metric == Metric.Healing ? row.Healed : row.Damage;
+        var total = Value(row, this.Settings.Metric);
 
         var dl = ImGui.GetWindowDrawList();
         var p = ImGui.GetCursorScreenPos();
         var h = rowHeight - this.Settings.RowSpacing;
 
-        var frac = max > 0 ? (float)(total / max) : 0f;
+        var frac = max > 0 ? Math.Clamp((float)(total / max), 0f, 1f) : 0f;
         frac = this.Advance(row.Name, frac);
         var colour = entry.Colour;
 
@@ -1002,6 +1036,8 @@ internal sealed class MeterWindow : Window
                 {
                     Damage = owner.Damage + pet.Damage,
                     Healed = owner.Healed + pet.Healed,
+                    DamageTaken = owner.DamageTaken + pet.DamageTaken,
+                    HealsTaken = owner.HealsTaken + pet.HealsTaken,
                     Deaths = owner.Deaths + pet.Deaths,
                     Dps = owner.Dps + pet.Dps,
                     Hps = owner.Hps + pet.Hps,
@@ -1022,19 +1058,17 @@ internal sealed class MeterWindow : Window
     {
         if (PetCache.TryGetValue(name, out var known)) return known;
 
-        var pet = false;
-
         foreach (var obj in Plugin.Objects)
         {
             if (obj is not IBattleNpc npc) continue;
             if (!string.Equals(npc.Name.TextValue, name, StringComparison.Ordinal)) continue;
 
-            pet = npc.BattleNpcKind == BattleNpcSubKind.Pet;
-            break;
+            var pet = npc.BattleNpcKind == BattleNpcSubKind.Pet;
+            PetCache[name] = pet;
+            return pet;
         }
 
-        PetCache[name] = pet;
-        return pet;
+        return false;
     }
 
     private static string? OwnerOf(string name)

@@ -64,6 +64,8 @@ internal sealed class Snapshot
 internal sealed class IinactLink : IDisposable
 {
 
+    internal const string RepoUrl = "https://raw.githubusercontent.com/marzent/IINACT/main/repo.json";
+
     private const string Channel = "DesMeter";
 
     private readonly ICallGateProvider<JObject, bool> receiver;

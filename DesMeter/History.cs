@@ -485,6 +485,8 @@ internal sealed class History
                     {
                         Damage = running.Damage + row.Damage,
                         Healed = running.Healed + row.Healed,
+                        DamageTaken = running.DamageTaken + row.DamageTaken,
+                        HealsTaken = running.HealsTaken + row.HealsTaken,
                         Deaths = running.Deaths + row.Deaths,
 
                         Job = string.IsNullOrEmpty(row.Job) ? running.Job : row.Job,
@@ -539,7 +541,17 @@ internal sealed class History
         {
             this.segments.Clear();
             this.live = null;
+            this.lastRaw = null;
+            this.seen.Clear();
             this.overallFrom = 0;
+            this.overallCache = null;
+            this.overallFrom_ = null;
+            this.overallCachedFrom = -1;
+            this.pvpTally.Clear();
+            this.pvpLastSeconds = 0;
+            this.pvpStarted = null;
+            this.pvpLogFile = string.Empty;
+            this.pvpLogOffset = 0;
 
             if (this.file is null) return;
 

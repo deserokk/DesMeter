@@ -23,9 +23,9 @@ internal sealed class Configuration : IPluginConfiguration
 
     public bool TeamColours { get; set; }
 
-    public int BreakdownSize { get; set; } = 1;
+    public uint UiAccentRgb { get; set; } = 0x00B4FF;
 
-    public float BreakdownTextScale { get; set; } = 1f;
+    public float UiScale { get; set; } = 1.0f;
 
     public const int MaxWindows = 5;
 
@@ -71,8 +71,6 @@ internal sealed class Configuration : IPluginConfiguration
     public bool DeathSkull;
 
     public bool CombinePets = true;
-
-    public bool LockNeedsAlt = true;
 
     internal void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }

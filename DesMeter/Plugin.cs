@@ -42,6 +42,9 @@ public sealed class Plugin : IDalamudPlugin
 
     internal static Fonts Typeface { get; } = new();
 
+    internal static Configuration? UiConfig { get; private set; }
+
+    private readonly UI.Fonts uiFonts = new();
     private readonly WindowSystem windows = new("DesMeter");
     private readonly Configuration config;
     private readonly IinactLink link;
@@ -55,6 +58,8 @@ public sealed class Plugin : IDalamudPlugin
     {
         Probe.Open();
         this.config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        UiConfig = this.config;
+        UI.Chrome.Attach(this.uiFonts);
         this.link = new IinactLink();
         this.link.History.Open();
         this.link.History.Record = this.recorder.Save;
@@ -68,7 +73,7 @@ public sealed class Plugin : IDalamudPlugin
             s => (s.RowId, s.Name.ExtractText(), s.Description.ExtractText()));
         this.config.Migrate();
 
-        this.options = new OptionsWindow(this.config);
+        this.options = new OptionsWindow(this.config, this.link, this.meters);
         this.breakdown = new BreakdownWindow(this.config, () => this.link.LocalName);
 
         this.windows.AddWindow(this.options);
@@ -190,6 +195,7 @@ public sealed class Plugin : IDalamudPlugin
         TextInput = ImGui.GetIO().WantTextInput;
 
         Typeface.Tick(ImGui.GetFontSize());
+        this.uiFonts.Tick();
         this.windows.Draw();
     }
 
@@ -299,12 +305,17 @@ public sealed class Plugin : IDalamudPlugin
     private void Toggle()
     {
         var anyHidden = this.meters.Exists(m => !m.IsOpen);
-        foreach (var m in this.meters) m.IsOpen = anyHidden;
+        foreach (var m in this.meters)
+        {
+            m.IsOpen = anyHidden;
+            m.Settings.Visible = anyHidden;
+        }
+        this.config.Save();
     }
 
     private void Open(MeterSettings settings)
     {
-        var meter = new MeterWindow(this.link, this.config, this.options, settings) { IsOpen = true };
+        var meter = new MeterWindow(this.link, this.config, this.options, settings) { IsOpen = settings.Visible };
 
         meter.OpenBreakdown = this.breakdown.Show;
 
@@ -368,6 +379,8 @@ public sealed class Plugin : IDalamudPlugin
         this.link.History.Flush();
         this.link.Dispose();
         Typeface.Dispose();
+        this.uiFonts.Dispose();
         this.breakdown.Dispose();
+        UiConfig = null;
     }
 }

@@ -45,6 +45,8 @@ internal sealed class MeterSettings
 
     public bool PvpWholeMatch { get; set; } = true;
 
+    public bool Visible { get; set; } = true;
+
     public bool Collapsed { get; set; }
 
     public float ExpandedHeight { get; set; }
@@ -64,6 +66,7 @@ internal sealed class MeterSettings
         ShowLimitBreak = this.ShowLimitBreak,
         CountLimitBreak = this.CountLimitBreak,
         PvpWholeMatch = this.PvpWholeMatch,
+        Visible = true,
 
         Locked = false,
     };

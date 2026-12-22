@@ -1,9 +1,7 @@
-﻿using System;
-using System.Linq;
-using System.Numerics;
-
+﻿using System.Linq;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Keys;
+using DesMeter.UI;
 
 namespace DesMeter;
 
@@ -18,21 +16,26 @@ internal static class KeyPicker
         VirtualKey.LSHIFT, VirtualKey.RSHIFT, VirtualKey.LBUTTON, VirtualKey.RBUTTON,
     ];
 
+    internal static void Reset() => capturing = false;
+
     internal static bool Draw(Configuration config)
     {
         if (!capturing)
         {
-            if (ImGui.Button($"{Label(config)}##desmeter-key")) capturing = true;
+            var bound = config.ToggleKey != VirtualKey.NO_KEY;
+            if (Chrome.NeonButton($"{Label(config)}##desmeter-key", bound ? Neon.Accent : Neon.Dim, primary: false, width: 150f * Chrome.Scale))
+                capturing = true;
 
-            ImGui.SameLine();
-            ImGui.TextDisabled("click, then press a key");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Click to bind a toggle hotkey. Press Escape while binding to clear.");
+
             return false;
         }
 
-        ImGui.TextColored(new Vector4(0.45f, 0.95f, 0.55f, 1f), "press a key...");
-        ImGui.SameLine();
+        Chrome.NeonButton("Press a key...##desmeter-key-listen", Neon.Green, primary: true, width: 150f * Chrome.Scale);
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
 
-        if (ImGui.Button("Cancel##desmeter-key-cancel"))
+        if (Chrome.NeonButton("Cancel##desmeter-key-cancel", Neon.Dim))
         {
             capturing = false;
             return false;
@@ -64,7 +67,7 @@ internal static class KeyPicker
 
     internal static string Label(Configuration config)
     {
-        if (config.ToggleKey == VirtualKey.NO_KEY) return "unbound";
+        if (config.ToggleKey == VirtualKey.NO_KEY) return "Unbound";
 
         return (config.ToggleCtrl ? "Ctrl+" : "")
              + (config.ToggleAlt ? "Alt+" : "")

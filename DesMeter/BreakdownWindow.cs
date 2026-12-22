@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
 using DesMeter.UI;
@@ -13,22 +14,18 @@ namespace DesMeter;
 internal sealed class BreakdownWindow : Window, IDisposable
 {
     private readonly Configuration config;
-    private readonly UiFonts fonts = new();
+    private readonly Func<string> localName;
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(760, 500), new Vector2(980, 660), new Vector2(1600, 1100));
 
     private Snapshot? snapshot;
     private string who = string.Empty;
-
-    private bool collapsed;
+    private bool minimized;
 
     private readonly Dictionary<string, Vector4> colours = new(StringComparer.Ordinal);
-
     private Snapshot? coloursFor;
     private bool coloursTeams;
 
-    private readonly Func<string> localName;
-
     private Task<FightAbilities>? abilities;
-
     private Snapshot? abilitiesFor;
     private FightAbilities? reportedRecording;
     private string noLog = string.Empty;
@@ -36,29 +33,37 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
     private readonly HashSet<string> expanded = new(StringComparer.Ordinal);
 
-    internal static readonly (string Name, Vector2 Size)[] Sizes =
-    {
-        ("Small", new Vector2(820f, 560f)),
-        ("Medium", new Vector2(980f, 660f)),
-        ("Large", new Vector2(1260f, 880f)),
-        ("Extra large", new Vector2(1600f, 1100f)),
-    };
+    private static float RailWidth => 232f * Chrome.Scale;
+    private static float FooterHeight => 32f * Chrome.TextScale;
+    private static float PlayerRowHeight => 36f * Chrome.TextScale;
 
     internal BreakdownWindow(Configuration config, Func<string> localName)
-        : base("DesMeter breakdown###DesMeterBreakdown",
-               ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoScrollbar
-               | ImGuiWindowFlags.NoScrollWithMouse | ImGuiWindowFlags.NoCollapse)
+        : base("DesMeter Breakdown###DesMeterBreakdown",
+               ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoCollapse
+               | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoScrollbar
+               | ImGuiWindowFlags.NoScrollWithMouse)
     {
         this.config = config;
         this.localName = localName;
-        Chrome.Attach(this.fonts);
+        this.RespectCloseHotkey = true;
     }
+
+    public override bool DrawConditions()
+        => Plugin.ClientState.IsLoggedIn
+        && !Plugin.GameGui.GameUiHidden
+        && !Plugin.Condition[ConditionFlag.BetweenAreas]
+        && !Plugin.Condition[ConditionFlag.BetweenAreas51]
+        && !Plugin.Condition[ConditionFlag.OccupiedInCutSceneEvent]
+        && !Plugin.Condition[ConditionFlag.OccupiedInEvent]
+        && !Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
+        && !Plugin.Condition[ConditionFlag.WatchingCutscene]
+        && !Plugin.Condition[ConditionFlag.WatchingCutscene78];
 
     internal void Show(Snapshot from, string player)
     {
         this.snapshot = from;
         this.who = player;
-        this.collapsed = false;
+        this.minimized = false;
         this.IsOpen = true;
 
         if (!ReferenceEquals(this.abilitiesFor, from))
@@ -78,234 +83,205 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
     public override void PreDraw()
     {
-        Chrome.UserTextScale = this.config.BreakdownTextScale;
-        this.fonts.Tick();
-
-        var full = Sizes[Math.Clamp(this.config.BreakdownSize, 0, Sizes.Length - 1)].Size * Chrome.Scale;
-
-        Chrome.CurrentSize = this.collapsed ? new Vector2(full.X, Chrome.HeaderHeight) : full;
-
-        this.Size = Chrome.CurrentSize;
-        this.SizeCondition = ImGuiCond.Always;
-
-        Theme.Push();
+        Neon.Push();
+        this.scaler.PreDraw(this.minimized);
     }
 
-    public override void PostDraw() => Theme.Pop();
+    public override void PostDraw() => Neon.Pop();
 
     public override void Draw()
     {
-        using var _ = this.fonts.Body.Push();
+        using var surface = Chrome.PushSurface();
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        this.scaler.Record(size, this.minimized);
+        Chrome.PaintShell(pos, size);
 
-        if (this.collapsed)
+        if (this.minimized)
         {
-            this.DrawCollapsed();
+            var min = true;
+            if (Chrome.WindowHeader(this.HeaderTitle, null, ref min, out _, out _))
+                this.IsOpen = false;
+            this.minimized = min;
             return;
         }
 
-        this.DrawRail();
+        var draw = ImGui.GetWindowDrawList();
+        var railW = RailWidth;
+        var stroke = MathF.Max(1f, Chrome.Scale);
 
-        ImGui.SameLine(0f, 0f);
+        draw.AddRectFilled(
+            pos + new Vector2(stroke, stroke),
+            new Vector2(pos.X + railW, pos.Y + size.Y - stroke),
+            Neon.U(Neon.Panel),
+            MathF.Max(0f, Chrome.WindowRounding - stroke),
+            ImDrawFlags.RoundCornersLeft);
+        draw.AddRectFilled(
+            new Vector2(pos.X + railW, pos.Y + stroke),
+            new Vector2(pos.X + railW + stroke, pos.Y + size.Y - stroke),
+            Neon.U(Neon.Edge));
 
-        var seam = ImGui.GetCursorScreenPos();
-        ImGui.GetWindowDrawList().AddRectFilled(seam, new Vector2(seam.X + 1f, seam.Y + ImGui.GetContentRegionAvail().Y),
-                                                Theme.U(Theme.RuleHair));
+        this.DrawRail(pos, railW, size.Y);
 
-        ImGui.SameLine(0f, 1f);
+        var padR = Chrome.Pad;
+        var rightLocalX = railW + stroke;
+        var rightW = MathF.Max(160f, size.X - rightLocalX);
+        var headerH = Chrome.HeaderHeight;
+        var rightPos = new Vector2(pos.X + rightLocalX, pos.Y);
 
-        if (ImGui.BeginChild("dm_body", new Vector2(0f, -1f), false, ImGuiWindowFlags.NoScrollbar))
+        using (Chrome.PushTitleFont())
         {
-
-            var origin = ImGui.GetCursorScreenPos();
-            var size = ImGui.GetContentRegionAvail();
-
-            this.DrawHeaderStrip(origin, size.X);
-            this.DrawMiddle(origin, size);
-            this.DrawFooter(origin, size);
+            var title = this.HeaderTitle;
+            var titleH = ImGui.GetTextLineHeight();
+            Chrome.TrackedCaps(new Vector2(rightPos.X + padR, pos.Y + (headerH - titleH) * 0.5f),
+                               title, Neon.Accent, tracking: 0.08f);
         }
 
+        var btnBox = Chrome.HeaderButtonBox;
+        var closeLocalX = size.X - padR - btnBox;
+        var minLocalX = closeLocalX - 4f * Chrome.Scale - btnBox;
+        var btnLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+
+        ImGui.SetCursorPos(new Vector2(minLocalX, btnLocalY));
+        if (Chrome.IconPill("##dm_bd_min", FontAwesomeIcon.ChevronUp, btnBox, Neon.Accent, subtle: true))
+            this.minimized = true;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Minimize");
+
+        ImGui.SetCursorPos(new Vector2(closeLocalX, btnLocalY));
+        if (Chrome.IconPill("##dm_bd_close", FontAwesomeIcon.Times, btnBox, Neon.Accent, subtle: true))
+            this.IsOpen = false;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Close");
+
+        Chrome.Rule(new Vector2(rightPos.X + padR, pos.Y + headerH), rightW - padR * 2f);
+
+        var bodyTop = headerH + padR * 0.75f;
+        var bodyH = MathF.Max(40f, size.Y - bodyTop - FooterHeight - padR * 0.5f);
+        ImGui.SetCursorPos(new Vector2(rightLocalX + padR, bodyTop));
+        if (ImGui.BeginChild("##dm_bd_middle", new Vector2(rightW - padR * 2f, bodyH), false))
+        {
+            if (this.snapshot is not { Rows.Count: > 0 } snap)
+                ImGui.TextColored(Neon.Dim, "Double-click a bar on the meter to inspect a player.");
+            else
+                this.DrawDetail(snap);
+        }
         ImGui.EndChild();
+
+        this.DrawFooter(new Vector2(rightPos.X, pos.Y + size.Y - FooterHeight), rightW);
     }
 
     private string HeaderTitle
         => this.snapshot is null ? "Breakdown" : this.who.Length > 0 ? this.Display(this.who) : "Pick a player";
 
-    private void DrawCollapsed()
+    private void DrawRail(Vector2 pos, float railW, float totalH)
     {
         var s = Chrome.Scale;
-        var origin = ImGui.GetCursorScreenPos();
-        var width = ImGui.GetContentRegionAvail().X;
-        var draw = ImGui.GetWindowDrawList();
+        var pad = Chrome.Pad;
+        var railPadX = pad * 0.75f;
+        var rowW = railW - railPadX * 2f;
 
-        draw.AddRectFilled(origin, origin + new Vector2(width, Chrome.HeaderHeight), Theme.U(Theme.Panel),
-                           Chrome.WindowRounding);
-
-        var tile = 22f * s;
-        var tileAt = new Vector2(origin.X + (14f * s), origin.Y + ((Chrome.HeaderHeight - tile) * 0.5f));
-        this.BrandTile(tileAt, tile);
-
-        using (this.fonts.Title.Push())
+        ImGui.SetCursorPos(Vector2.Zero);
+        if (ImGui.BeginChild("##dm_bd_rail", new Vector2(railW, totalH), false, ImGuiWindowFlags.NoScrollbar))
         {
-            var line = ImGui.GetTextLineHeight();
-            Chrome.TrackedCaps(new Vector2(tileAt.X + tile + (10f * s), origin.Y + ((Chrome.HeaderHeight - line) * 0.5f)),
-                               this.HeaderTitle, Theme.Ink);
-        }
+            var y = pos.Y + pad;
+            var what = this.snapshot is null
+                ? "No encounter"
+                : string.IsNullOrEmpty(this.snapshot.Title) ? "Encounter" : this.snapshot.Title;
 
-        this.DrawWindowButtons(origin, width);
-    }
-
-    private void DrawHeaderStrip(Vector2 origin, float width)
-    {
-        var draw = ImGui.GetWindowDrawList();
-
-        draw.AddRectFilled(origin, new Vector2(origin.X + width, origin.Y + Chrome.HeaderHeight), Theme.U(Theme.Panel),
-                           Chrome.WindowRounding, ImDrawFlags.RoundCornersTopRight);
-
-        using (this.fonts.Title.Push())
-        {
-            var line = ImGui.GetTextLineHeight();
-            Chrome.TrackedCaps(new Vector2(origin.X + Chrome.Pad, origin.Y + ((Chrome.HeaderHeight - line) * 0.5f)),
-                               this.HeaderTitle, Theme.Ink);
-        }
-
-        this.DrawWindowButtons(origin, width);
-
-        draw.AddRectFilled(new Vector2(origin.X, origin.Y + Chrome.HeaderHeight),
-                           new Vector2(origin.X + width, origin.Y + Chrome.HeaderHeight + 1f), Theme.U(Theme.RuleHair));
-    }
-
-    private void DrawWindowButtons(Vector2 origin, float width)
-    {
-        var s = Chrome.Scale;
-        var box = 30f * s;
-        var top = origin.Y + ((Chrome.HeaderHeight - box) * 0.5f);
-
-        ImGui.SetCursorScreenPos(new Vector2(origin.X + width - box - (14f * s), top));
-        if (Chrome.GlyphButton("dm_close", FontAwesomeIcon.Times)) this.IsOpen = false;
-
-        ImGui.SetCursorScreenPos(new Vector2(origin.X + width - (box * 2f) - (18f * s), top));
-        if (Chrome.GlyphButton("dm_collapse", this.collapsed ? FontAwesomeIcon.WindowMaximize : FontAwesomeIcon.WindowMinimize))
-            this.collapsed = !this.collapsed;
-    }
-
-    private void DrawRail()
-    {
-        var s = Chrome.Scale;
-        var origin = ImGui.GetCursorScreenPos();
-        var height = ImGui.GetContentRegionAvail().Y;
-
-        ImGui.GetWindowDrawList().AddRectFilled(origin, new Vector2(origin.X + Chrome.RailWidth, origin.Y + height),
-                                                Theme.U(Theme.Panel), Chrome.WindowRounding, ImDrawFlags.RoundCornersLeft);
-
-        if (ImGui.BeginChild("dm_rail", new Vector2(Chrome.RailWidth, -1f), false, ImGuiWindowFlags.NoScrollbar))
-        {
-            ImGui.Dummy(new Vector2(0f, 15f * s));
-            ImGui.Indent(Chrome.RailPad);
-            this.DrawBrand();
-            ImGui.Unindent(Chrome.RailPad);
-            ImGui.Dummy(new Vector2(0f, 15f * s));
-
-            Chrome.Rule(Chrome.RailPad);
-            ImGui.Dummy(new Vector2(0f, 8f * s));
-
-            if (this.snapshot is { Rows.Count: > 0 } snap)
+            using (Chrome.PushTitleFont())
             {
-                ImGui.Indent(Chrome.RailPad);
-                var width = ImGui.GetContentRegionAvail().X - Chrome.RailPad;
+                Chrome.TextAt(new Vector2(pos.X + railPadX, y), Chrome.Fit(what, rowW), Neon.Body);
+                y += ImGui.GetTextLineHeight() + 2f * s;
+            }
+
+            using (Chrome.PushLabelFont())
+            {
+                if (this.snapshot is { Zone.Length: > 0 } snap)
+                    Chrome.TextAt(new Vector2(pos.X + railPadX, y), Chrome.Fit(snap.Zone, rowW), Neon.Dim);
+                y += ImGui.GetTextLineHeight() + 10f * s;
+            }
+
+            Chrome.Rule(new Vector2(pos.X + railPadX, y), rowW);
+            ImGui.SetCursorScreenPos(new Vector2(pos.X + railPadX, y + 8f * s));
+
+            if (this.snapshot is { Rows.Count: > 0 } sSnap)
+            {
                 var total = 0d;
-                foreach (var r in snap.Rows) total += r.Damage;
+                foreach (var r in sSnap.Rows) total += r.Damage;
 
-                foreach (var row in snap.Rows)
+                foreach (var row in sSnap.Rows)
                 {
-                    if (this.PlayerRow(row, row.Name == this.who, width, total)) this.who = row.Name;
+                    ImGui.SetCursorPosX(railPadX);
+                    if (this.PlayerRow(row, row.Name == this.who, rowW, total))
+                        this.who = row.Name;
                 }
-
-                ImGui.Unindent(Chrome.RailPad);
             }
         }
-
         ImGui.EndChild();
-    }
-
-    private void DrawBrand()
-    {
-        var s = Chrome.Scale;
-        var origin = ImGui.GetCursorScreenPos();
-        var room = Chrome.RailWidth - (Chrome.RailPad * 2f);
-
-        var what = this.snapshot is null
-            ? "No encounter"
-            : string.IsNullOrEmpty(this.snapshot.Title) ? "Encounter" : this.snapshot.Title;
-
-        using (this.fonts.Title.Push())
-            Chrome.TextAt(origin, Chrome.Fit(what, room), Theme.Ink);
-
-        using (this.fonts.Label.Push())
-        {
-            if (this.snapshot is { Zone.Length: > 0 } snap)
-                Chrome.TextAt(new Vector2(origin.X, origin.Y + (18f * s)), Chrome.Fit(snap.Zone, room), Theme.Faint);
-        }
-
-        ImGui.Dummy(new Vector2(room, 30f * s));
-    }
-
-    private void BrandTile(Vector2 at, float tile)
-    {
-        var s = Chrome.Scale;
-        ImGui.GetWindowDrawList().AddRectFilled(at, at + new Vector2(tile, tile), Theme.U(Theme.Accent), 8f * s);
-
-        var glyph = Chrome.IconSize(FontAwesomeIcon.ChartBar);
-        Chrome.Icon(at + ((new Vector2(tile, tile) - glyph) * 0.5f), FontAwesomeIcon.ChartBar, Theme.OnColour(Theme.Accent));
     }
 
     private bool PlayerRow(MeterRow row, bool active, float width, double total)
     {
+        var s = Chrome.Scale;
         var ts = Chrome.TextScale;
         var draw = ImGui.GetWindowDrawList();
         var origin = ImGui.GetCursorScreenPos();
+        var rowH = PlayerRowHeight;
 
-        var clicked = ImGui.InvisibleButton($"##player{row.Name}", new Vector2(width, Chrome.RowHeight));
+        var clicked = ImGui.InvisibleButton($"##player{row.Name}", new Vector2(width, rowH));
         var hovered = ImGui.IsItemHovered();
 
-        if (active || hovered)
+        var accent = Neon.Accent;
+        var rounding = 8f * s;
+
+        if (active)
         {
-            draw.AddRectFilled(origin, origin + new Vector2(width, Chrome.RowHeight),
-                               Theme.U(active ? Theme.Raised : Theme.Field), 8f * Chrome.Scale);
+            var flicker = 0.70f + 0.30f * Neon.Flicker();
+            draw.AddRectFilled(origin, origin + new Vector2(width, rowH),
+                               Neon.U(accent with { W = 0.14f }), rounding);
+            var barW = MathF.Max(3f, 3f * s);
+            var barPad = 6f * s;
+            draw.AddRectFilled(
+                new Vector2(origin.X, origin.Y + barPad),
+                new Vector2(origin.X + barW, origin.Y + rowH - barPad),
+                Neon.U(accent with { W = flicker }), 999f);
+        }
+        else if (hovered)
+        {
+            draw.AddRectFilled(origin, origin + new Vector2(width, rowH),
+                               Neon.U(Neon.WellHover), rounding);
         }
 
         var icon = 22f * ts;
-        JobIcons.Draw(row.Job, new Vector2(origin.X + (8f * ts), origin.Y + ((Chrome.RowHeight - icon) * 0.5f)), icon);
+        JobIcons.Draw(row.Job, new Vector2(origin.X + 8f * ts, origin.Y + (rowH - icon) * 0.5f), icon);
 
         var share = total > 0 ? $"{row.Damage / total * 100:N1}%" : string.Empty;
         var shareWidth = 0f;
 
-        using (this.fonts.Label.Push())
+        using (Chrome.PushLabelFont())
         {
             if (share.Length > 0)
             {
                 var size = ImGui.CalcTextSize(share);
-                shareWidth = size.X + (10f * ts);
-                Chrome.TextAt(new Vector2(origin.X + width - size.X - (10f * ts), origin.Y + ((Chrome.RowHeight - size.Y) * 0.5f)),
-                              share, Theme.Faint);
+                shareWidth = size.X + 10f * ts;
+                Chrome.TextAt(new Vector2(origin.X + width - size.X - 8f * ts, origin.Y + (rowH - size.Y) * 0.5f),
+                              share, Neon.Dim);
             }
         }
 
-        var nameX = origin.X + (38f * ts);
-        var label = Chrome.Fit(this.Display(row.Name), origin.X + width - shareWidth - nameX - (8f * ts));
+        var nameX = origin.X + 36f * ts;
+        var label = Chrome.Fit(this.Display(row.Name), MathF.Max(20f, origin.X + width - shareWidth - nameX - 6f * ts));
         var line = ImGui.CalcTextSize(label);
-        Chrome.TextAt(new Vector2(nameX, origin.Y + ((Chrome.RowHeight - line.Y) * 0.5f)), label,
-                      active || hovered ? Theme.Ink : Theme.Dim);
+        Chrome.TextAt(new Vector2(nameX, origin.Y + (rowH - line.Y) * 0.5f), label,
+                      active ? accent : hovered ? Neon.Body : Neon.Dim);
 
-        ImGui.SetCursorScreenPos(new Vector2(origin.X, origin.Y + Chrome.RowHeight + (4f * Chrome.Scale)));
+        ImGui.SetCursorScreenPos(new Vector2(origin.X, origin.Y + rowH + 3f * s));
         return clicked;
     }
 
-    private void DrawFooter(Vector2 bodyOrigin, Vector2 bodySize)
+    private void DrawFooter(Vector2 origin, float width)
     {
-        var origin = new Vector2(bodyOrigin.X, bodyOrigin.Y + bodySize.Y - Chrome.FooterHeight);
-        var draw = ImGui.GetWindowDrawList();
-
-        draw.AddRectFilled(origin, new Vector2(origin.X + bodySize.X, origin.Y + 1f), Theme.U(Theme.RuleHair));
+        var pad = Chrome.Pad;
+        Chrome.Rule(new Vector2(origin.X + pad, origin.Y), width - pad * 2f);
 
         if (this.snapshot is not { } snap) return;
 
@@ -313,27 +289,13 @@ internal sealed class BreakdownWindow : Window, IDisposable
         if (!string.IsNullOrEmpty(snap.Zone)) parts.Add(snap.Zone);
         parts.Add(snap.CapturedAt.ToString("HH:mm"));
 
-        var y = origin.Y + ((Chrome.FooterHeight - ImGui.GetTextLineHeight()) * 0.5f);
-        Chrome.TextAt(new Vector2(origin.X + Chrome.Pad, y), Chrome.Fit(string.Join("  ·  ", parts), bodySize.X - (Chrome.Pad * 2f)),
-                      Theme.Faint);
-    }
-
-    private void DrawMiddle(Vector2 bodyOrigin, Vector2 bodySize)
-    {
-        var top = bodyOrigin.Y + Chrome.HeaderHeight + 1f;
-        var height = bodySize.Y - Chrome.HeaderHeight - 1f - Chrome.FooterHeight;
-
-        ImGui.SetCursorScreenPos(new Vector2(bodyOrigin.X + Chrome.Pad, top + Chrome.Pad));
-
-        if (ImGui.BeginChild("dm_middle", new Vector2(bodySize.X - (Chrome.Pad * 2f), height - (Chrome.Pad * 2f)), false))
+        using (Chrome.PushLabelFont())
         {
-            if (this.snapshot is not { Rows.Count: > 0 } snap)
-                ImGui.TextDisabled("Double-click a bar on the meter to open someone here.");
-            else
-                this.DrawDetail(snap);
+            var y = origin.Y + (FooterHeight - ImGui.GetTextLineHeight()) * 0.5f;
+            Chrome.TextAt(new Vector2(origin.X + pad, y),
+                          Chrome.Fit(string.Join("  ·  ", parts), width - pad * 2f),
+                          Neon.Dim);
         }
-
-        ImGui.EndChild();
     }
 
     private enum View { Damage, Healing, Taken }
@@ -369,25 +331,29 @@ internal sealed class BreakdownWindow : Window, IDisposable
     {
         if (IsPvp(snap))
         {
-            ImGui.TextDisabled("PvP breakdown not built yet.");
+            Chrome.BeginCard();
+            ImGui.TextColored(Neon.Dim, "PvP breakdown not built yet.");
+            Chrome.EndCard();
             return;
         }
 
         var row = snap.Rows.Find(r => r.Name == this.who);
-
         if (row is null)
         {
-            ImGui.TextDisabled("Pick someone on the left.");
+            Chrome.BeginCard();
+            ImGui.TextColored(Neon.Dim, "Pick someone on the left.");
+            Chrome.EndCard();
             return;
         }
 
+        Chrome.BeginCard();
         Chrome.SectionLabel("Summary");
 
         ImGui.SameLine(0f, 10f * Chrome.Scale);
-        using (this.fonts.Label.Push())
-            ImGui.TextDisabled("(These figures are not 100% accurate and may differ from FFLogs figures slightly)");
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, "(Figures may differ slightly from FFLogs)");
 
-        ImGui.Dummy(new Vector2(0f, 2f * Chrome.Scale));
+        ImGui.Dummy(new Vector2(0f, 4f * Chrome.Scale));
 
         if (ImGui.BeginTable("##stats", 4, ImGuiTableFlags.SizingStretchSame))
         {
@@ -408,13 +374,17 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
             ImGui.EndTable();
         }
+        Chrome.EndCard();
 
-        ImGui.Dummy(new Vector2(0f, 10f * Chrome.Scale));
+        Chrome.BeginCard();
         this.DrawPies(snap, row.Name);
+        Chrome.EndCard();
 
-        ImGui.Dummy(new Vector2(0f, 10f * Chrome.Scale));
+        Chrome.BeginCard();
         Chrome.SectionLabel(Pies[(int)this.view].Label);
+        ImGui.Spacing();
         this.DrawAbilities(snap, row);
+        Chrome.EndCard();
     }
 
     private void DrawPies(Snapshot snap, string highlight)
@@ -422,18 +392,18 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var s = Chrome.Scale;
         var dl = ImGui.GetWindowDrawList();
         var origin = ImGui.GetCursorScreenPos();
-        var width = ImGui.GetContentRegionAvail().X;
+        var width = Chrome.CardInnerWidth;
 
-        var gap = 48f * s;
-        var radius = MathF.Min(74f * s, (width - (gap * 2f)) / 6f);
-        var labelHeight = 26f * s;
-        var rowWidth = (radius * 6f) + (gap * 2f);
-        var left = origin.X + ((width - rowWidth) * 0.5f);
+        var gap = 42f * s;
+        var radius = MathF.Min(68f * s, MathF.Max(28f * s, (width - gap * 2f) / 6f));
+        var labelHeight = 24f * s;
+        var rowWidth = radius * 6f + gap * 2f;
+        var left = origin.X + (width - rowWidth) * 0.5f;
 
         for (var i = 0; i < Pies.Length; i++)
         {
             var (view, label) = Pies[i];
-            var centre = new Vector2(left + radius + (i * ((radius * 2f) + gap)), origin.Y + radius + 6f);
+            var centre = new Vector2(left + radius + i * (radius * 2f + gap), origin.Y + radius + 6f * s);
             var selected = view == this.view;
 
             var total = 0d;
@@ -443,7 +413,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
             if (total <= 0)
             {
-                dl.AddCircle(centre, radius, Theme.U(Theme.RuleStrong), 48, 2f * s);
+                dl.AddCircle(centre, radius, Neon.U(Neon.EdgeStrong), 48, 2f * s);
             }
             else
             {
@@ -461,37 +431,39 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
                     var out_ = picked ? 6f * s : under ? 3f * s : 0f;
                     var nudge = out_ > 0
-                        ? new Vector2(MathF.Cos(angle + (sweep / 2f)), MathF.Sin(angle + (sweep / 2f))) * out_
+                        ? new Vector2(MathF.Cos(angle + sweep / 2f), MathF.Sin(angle + sweep / 2f)) * out_
                         : Vector2.Zero;
 
                     var alpha = selected ? (picked || under ? 1f : 0.62f) : (picked || under ? 0.7f : 0.32f);
 
                     dl.PathLineTo(centre + nudge);
                     dl.PathArcTo(centre + nudge, radius, angle, angle + sweep, 48);
-                    dl.PathFillConvex(Theme.U(colour with { W = alpha }));
+                    dl.PathFillConvex(Neon.U(colour with { W = alpha }));
 
                     angle += sweep;
                 }
             }
 
-            using (this.fonts.Label.Push())
+            using (Chrome.PushLabelFont())
             {
                 var text = label.ToUpperInvariant();
                 var size = ImGui.CalcTextSize(text);
-                var tracked = size.X + (text.Length * ImGui.GetFontSize() * 0.14f);
-                var at = new Vector2(centre.X - (tracked * 0.5f), centre.Y + radius + (10f * s));
-                Chrome.TrackedCaps(at, text, selected ? Theme.Accent : inside ? Theme.Dim : Theme.Faint);
+                var tracked = size.X + text.Length * ImGui.GetFontSize() * 0.10f;
+                var at = new Vector2(centre.X - tracked * 0.5f, centre.Y + radius + 10f * s);
+                Chrome.TrackedCaps(at, text, selected ? Neon.Accent : inside ? Neon.Body : Neon.Dim, tracking: 0.10f);
 
                 if (selected)
-                    dl.AddRectFilled(new Vector2(at.X, at.Y + size.Y + (4f * s)), new Vector2(at.X + tracked, at.Y + size.Y + (6f * s)),
-                                     Theme.U(Theme.Accent), 1f * s);
+                    dl.AddRectFilled(
+                        new Vector2(at.X, at.Y + size.Y + 4f * s),
+                        new Vector2(at.X + tracked, at.Y + size.Y + 6f * s),
+                        Neon.U(Neon.Accent), 999f);
             }
 
             if (hovered is { Length: > 0 } && snap.Rows.Find(r => r.Name == hovered) is { } over)
             {
                 ImGui.BeginTooltip();
                 ImGui.TextUnformatted(this.Display(over.Name));
-                ImGui.TextDisabled($"{Format.Short(ValueOf(over, view))}   {ValueOf(over, view) / total * 100:N1}% of {label.ToLowerInvariant()}");
+                ImGui.TextColored(Neon.Dim, $"{Format.Short(ValueOf(over, view))}   {ValueOf(over, view) / total * 100:N1}% of {label.ToLowerInvariant()}");
                 ImGui.EndTooltip();
             }
 
@@ -502,7 +474,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
             }
         }
 
-        ImGui.Dummy(new Vector2(width, (radius * 2f) + 12f + labelHeight));
+        ImGui.Dummy(new Vector2(width, radius * 2f + 12f * s + labelHeight));
     }
 
     private static string? PieHit(Snapshot snap, View view, Vector2 centre, float radius, double total, out bool inside)
@@ -516,7 +488,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         inside = true;
         if (total <= 0) return null;
 
-        var a = MathF.Atan2(d.Y, d.X) + (MathF.PI / 2f);
+        var a = MathF.Atan2(d.Y, d.X) + MathF.PI / 2f;
         if (a < 0) a += MathF.PI * 2f;
 
         var angle = 0f;
@@ -594,7 +566,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
             var raw = p switch { Part.Hit => l.Raw, Part.Ticks => l.TickRaw, _ => l.Raw + l.TickRaw };
             var landed = p switch { Part.Hit => l.Direct, Part.Ticks => l.TickAmount, _ => l.Amount };
-            return raw > 0 && raw > landed ? $"{(1 - (landed / raw)) * 100:N2}%" : "-";
+            return raw > 0 && raw > landed ? $"{(1 - landed / raw) * 100:N2}%" : "-";
         }),
     };
 
@@ -605,30 +577,28 @@ internal sealed class BreakdownWindow : Window, IDisposable
     };
 
     private static double Casts(AbilityLine l) => Math.Max(1, l.Casts);
-
     private static double Hits(AbilityLine l) => Math.Max(1, l.Hits);
-
     private static string Count(int n) => n > 0 ? n.ToString() : "-";
 
     private void DrawAbilities(Snapshot snap, MeterRow row)
     {
         if (this.abilities is null)
         {
-            ImGui.TextDisabled(snap.Title == "Overall"
-                ? "Abilities are per pull. Open a single fight from the list."
+            ImGui.TextColored(Neon.Dim, snap.Title == "Overall"
+                ? "Abilities are per pull. Open a single fight from the segment list."
                 : this.noLog);
             return;
         }
 
         if (!this.abilities.IsCompleted)
         {
-            ImGui.TextDisabled("Reading the log...");
+            ImGui.TextColored(Neon.Dim, "Reading the log...");
             return;
         }
 
         if (this.abilities.IsFaulted || this.abilities.IsCanceled)
         {
-            ImGui.TextDisabled("Couldn't read the log for this fight.");
+            ImGui.TextColored(Neon.Red, "Couldn't read the log for this fight.");
             return;
         }
 
@@ -642,7 +612,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         if (fight.Problem is { } problem)
         {
-            ImGui.TextDisabled(problem);
+            ImGui.TextColored(Neon.Dim, problem);
             return;
         }
 
@@ -656,7 +626,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var name = this.Display(row.Name);
         if (!table.TryGetValue(name, out var lines) || lines.Count == 0)
         {
-            ImGui.TextDisabled("Nothing for this player in the log.");
+            ImGui.TextColored(Neon.Dim, "Nothing for this player in the log.");
             return;
         }
 
@@ -670,7 +640,6 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         var seconds = Math.Max(1, fight.Seconds);
         var colour = this.ColourOf(row);
-        var s = Chrome.Scale;
 
         const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
 
@@ -678,7 +647,6 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch, 1.0f);
         ImGui.TableSetupColumn("Amount", ImGuiTableColumnFlags.WidthStretch, 1.4f);
-
         var ts = Chrome.TextScale;
         foreach (var c in columns) ImGui.TableSetupColumn(c.Header, ImGuiTableColumnFlags.WidthFixed, c.Width * ts);
         ImGui.TableSetupColumn(rate, ImGuiTableColumnFlags.WidthFixed, 64f * ts);
@@ -719,7 +687,12 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         ImGui.EndTable();
 
-        if (note.Length > 0) ImGui.TextDisabled(note);
+        if (note.Length > 0)
+        {
+            ImGui.Spacing();
+            using (Chrome.PushLabelFont())
+                ImGui.TextColored(Neon.Dim, note);
+        }
     }
 
     private void AbilityRow(string icon, string label, AbilityLine data, Part part, double amount, double total, double biggest,
@@ -742,8 +715,9 @@ internal sealed class BreakdownWindow : Window, IDisposable
         shown += estimated ? "*" : string.Empty;
 
         var used = Abilities.Icon(dl, new Vector2(x, at.Y), line, icon);
-        Chrome.TextAt(new Vector2(x + used + (used > 0 ? 6f * s : 0f), at.Y), Chrome.Fit(shown, width - used - (24f * s)),
-                      indent ? Theme.Dim : Theme.Ink);
+        Chrome.TextAt(new Vector2(x + used + (used > 0 ? 6f * s : 0f), at.Y),
+                      Chrome.Fit(shown, MathF.Max(20f, width - used - 24f * s)),
+                      indent ? Neon.Dim : Neon.Body);
 
         if (expandable)
         {
@@ -753,7 +727,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
             var glyph = open ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight;
             var size = Chrome.IconSize(glyph);
-            Chrome.Icon(new Vector2(at.X + width - size.X, at.Y + ((line - size.Y) * 0.5f)), glyph, Theme.Dim);
+            Chrome.Icon(new Vector2(at.X + width - size.X, at.Y + (line - size.Y) * 0.5f), glyph, Neon.Dim);
         }
         else
         {
@@ -767,25 +741,24 @@ internal sealed class BreakdownWindow : Window, IDisposable
             var value = Short(amount);
             var pctWidth = 54f * s;
             var valueWidth = ImGui.CalcTextSize(value).X;
-            var barRoom = MathF.Max(0f, room - pctWidth - valueWidth - (10f * s));
+            var barRoom = MathF.Max(0f, room - pctWidth - valueWidth - 10f * s);
             var barLength = biggest > 0 ? barRoom * (float)(amount / biggest) : 0f;
             var barHeight = line * 0.62f;
-            var barTop = cell.Y + ((line - barHeight) * 0.5f);
+            var barTop = cell.Y + (line - barHeight) * 0.5f;
 
-            Chrome.TextAt(cell, total > 0 ? $"{amount / total * 100:N2}%" : "-", Theme.Dim);
-
+            Chrome.TextAt(cell, total > 0 ? $"{amount / total * 100:N2}%" : "-", Neon.Dim);
             var tail = amount > 0 ? barLength * (float)(Math.Min(shieldTail, amount) / amount) : 0f;
             var lit = barLength - tail;
             var barLeft = cell.X + pctWidth;
 
             if (lit > 0)
                 dl.AddRectFilled(new Vector2(barLeft, barTop), new Vector2(barLeft + lit, barTop + barHeight),
-                                 Theme.U(estimated && tail <= 0 ? colour with { W = 0.5f } : colour), 2f * s);
+                                 Neon.U(estimated && tail <= 0 ? colour with { W = 0.5f } : colour), 2f * s);
 
             if (tail > 0)
                 dl.AddRectFilled(new Vector2(barLeft + lit, barTop), new Vector2(barLeft + barLength, barTop + barHeight),
-                                 Theme.U(new Vector4(colour.X * 0.45f, colour.Y * 0.45f, colour.Z * 0.45f, 1f)), 2f * s);
-            Chrome.TextAt(new Vector2(cell.X + room - valueWidth, cell.Y), value, estimated ? Theme.Dim : Theme.Ink);
+                                 Neon.U(new Vector4(colour.X * 0.45f, colour.Y * 0.45f, colour.Z * 0.45f, 1f)), 2f * s);
+            Chrome.TextAt(new Vector2(cell.X + room - valueWidth, cell.Y), value, estimated ? Neon.Dim : Neon.Body);
             ImGui.Dummy(new Vector2(room, line));
         }
 
@@ -843,15 +816,15 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var bodyHeight = ImGui.GetTextLineHeight();
 
         float valueHeight;
-        using (this.fonts.Title.Push()) valueHeight = ImGui.GetTextLineHeight();
+        using (Chrome.PushTitleFont()) valueHeight = ImGui.GetTextLineHeight();
 
-        Chrome.TextAt(new Vector2(at.X, at.Y + ((valueHeight - bodyHeight) * 0.5f)), label, Theme.Dim);
-        var gap = ImGui.CalcTextSize(label).X + (8f * s);
+        Chrome.TextAt(new Vector2(at.X, at.Y + (valueHeight - bodyHeight) * 0.5f), label, Neon.Dim);
+        var gap = ImGui.CalcTextSize(label).X + 8f * s;
 
-        using (this.fonts.Title.Push())
-            Chrome.TextAt(new Vector2(at.X + gap, at.Y), Chrome.Fit(value, width - gap - (8f * s)), Theme.Ink);
+        using (Chrome.PushTitleFont())
+            Chrome.TextAt(new Vector2(at.X + gap, at.Y), Chrome.Fit(value, MathF.Max(20f, width - gap - 8f * s)), Neon.Body);
 
-        ImGui.Dummy(new Vector2(width, valueHeight + (6f * s)));
+        ImGui.Dummy(new Vector2(width, valueHeight + 6f * s));
     }
 
     private static string Biggest(string maxHit)
@@ -867,6 +840,5 @@ internal sealed class BreakdownWindow : Window, IDisposable
     public void Dispose()
     {
         this.cancel?.Cancel();
-        this.fonts.Dispose();
     }
 }
