@@ -383,7 +383,8 @@ internal static class LogReader
         var targetDebuffs = new Dictionary<string, List<TimedBuff>>(StringComparer.Ordinal);
         var selfGuarantee = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
-        var gcdCasts = new Dictionary<string, List<(DateTime At, float CastSec, float RecastSec)>>(StringComparer.Ordinal);
+        var gcdCasts = new Dictionary<string, List<(DateTime Start, DateTime Resolve, float CastSec, float RecastSec)>>(StringComparer.Ordinal);
+        var castStarts = new Dictionary<(string Player, string ActionId), (DateTime At, double CastSec)>();
         var partyEnemyHits = new List<DateTime>();
 
         var playerDeaths = new List<(DateTime At, string Player)>();
@@ -569,7 +570,17 @@ internal static class LogReader
 
             var type = raw.AsSpan(0, bar);
 
-            if (type is "21" or "22")
+            if (type is "20")
+            {
+
+                var f = raw.Split('|', 10);
+                if (f.Length >= 9 && players.Contains(f[3]))
+                {
+                    var ct = double.TryParse(f[8], NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) ? secs : 0;
+                    castStarts[(f[3], f[4])] = (ParseTime(f[1]), ct);
+                }
+            }
+            else if (type is "21" or "22")
             {
                 var f = raw.Split('|');
                 if (f.Length < 47) continue;
@@ -616,9 +627,18 @@ internal static class LogReader
 
                         if (source != "Limit Break" && TryGetGcd(f[4], out var gcdInfo))
                         {
+                            var castStart = at;
+                            if (castStarts.Remove((source, f[4]), out var cs))
+                            {
+                                var elapsed = (at - cs.At).TotalSeconds;
+                                var maxExpected = Math.Max(cs.CastSec, gcdInfo.CastSec) + 1.5;
+                                if (elapsed >= 0.05 && elapsed <= maxExpected)
+                                    castStart = cs.At;
+                            }
+
                             if (!gcdCasts.TryGetValue(source, out var gList))
-                                gcdCasts[source] = gList = new List<(DateTime, float, float)>();
-                            gList.Add((at, gcdInfo.CastSec, gcdInfo.RecastSec));
+                                gcdCasts[source] = gList = new List<(DateTime, DateTime, float, float)>();
+                            gList.Add((castStart, at, gcdInfo.CastSec, gcdInfo.RecastSec));
                         }
 
                         if (MitBuffs.ActionToMitName(f[5]) is { } mitCastName)
@@ -1400,7 +1420,7 @@ internal static class LogReader
     }
 
     private static Dictionary<string, double> ComputeGcdUptime(
-        Dictionary<string, List<(DateTime At, float CastSec, float RecastSec)>> gcdCasts,
+        Dictionary<string, List<(DateTime Start, DateTime Resolve, float CastSec, float RecastSec)>> gcdCasts,
         List<DateTime> partyEnemyHits,
         DateTime fightStart,
         DateTime fightEnd)
@@ -1413,8 +1433,9 @@ internal static class LogReader
         {
             foreach (var c in casts)
             {
-                if (firstGcd is null || c.At < firstGcd.Value) firstGcd = c.At;
-                var end = c.At.AddSeconds(Math.Max(c.CastSec, c.RecastSec));
+                if (firstGcd is null || c.Start < firstGcd.Value) firstGcd = c.Start;
+                var recastEnd = c.Start.AddSeconds(c.RecastSec);
+                var end = c.Resolve > recastEnd ? c.Resolve : recastEnd;
                 if (lastGcdEnd is null || end > lastGcdEnd.Value) lastGcdEnd = end;
             }
         }
@@ -1451,13 +1472,13 @@ internal static class LogReader
         foreach (var (player, casts) in gcdCasts)
         {
             if (casts.Count == 0) continue;
-            casts.Sort((a, b) => a.At.CompareTo(b.At));
+            casts.Sort((a, b) => a.Start.CompareTo(b.Start));
 
             var samples = new List<double>();
             for (var i = 1; i < casts.Count; i++)
             {
                 if (casts[i - 1].RecastSec < 2.4f || casts[i - 1].CastSec > 2.55f) continue;
-                var dt = (casts[i].At - casts[i - 1].At).TotalSeconds;
+                var dt = (casts[i].Start - casts[i - 1].Start).TotalSeconds;
                 if (dt is >= 1.85 and <= 2.65) samples.Add(dt);
             }
 
@@ -1472,11 +1493,12 @@ internal static class LogReader
             var spans = new List<(DateTime Start, DateTime End)>(casts.Count);
             foreach (var c in casts)
             {
-                var rawDur = Math.Max(c.CastSec, c.RecastSec);
-                var dur = c.RecastSec >= 2.0f ? rawDur * haste : rawDur;
-                var a = c.At < fightStart ? fightStart : c.At;
-                var b = c.At.AddSeconds(dur);
-                if (b > fightEnd) b = fightEnd;
+                var recastDur = c.RecastSec >= 2.0f ? c.RecastSec * haste : c.RecastSec;
+                var recastEnd = c.Start.AddSeconds(recastDur);
+                var rawEnd = c.Resolve > recastEnd ? c.Resolve : recastEnd;
+
+                var a = c.Start < fightStart ? fightStart : c.Start;
+                var b = rawEnd > fightEnd ? fightEnd : rawEnd;
                 if (b > a) spans.Add((a, b));
             }
 
