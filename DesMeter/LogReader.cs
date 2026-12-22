@@ -41,6 +41,7 @@ internal sealed class FightAbilities
     public readonly Dictionary<string, List<AbilityLine>> Damage = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Healing = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Taken = new(StringComparer.Ordinal);
+    public Dictionary<string, RdpsSummary> Rdps = new(StringComparer.Ordinal);
 
     public double Seconds;
 
@@ -69,17 +70,81 @@ internal static class LogReader
     internal static Task<FightAbilities> ReadAsync(Snapshot fight, string localName, CancellationToken cancel)
         => Task.Run(() => Read(fight, localName, cancel), cancel);
 
+    internal static void StampRdpsAsync(Snapshot fight, string localName)
+    {
+        if (fight.RdpsReady || fight.RdpsQueued || fight.Pvp || fight.Title == "Overall"
+            || string.IsNullOrEmpty(fight.LogFile) || fight.Rows.Count == 0)
+            return;
+
+        fight.RdpsQueued = true;
+
+        Task.Run(() =>
+        {
+            try
+            {
+                var abilities = Read(fight, localName, CancellationToken.None);
+                if (abilities.Problem is not null || abilities.Rdps.Count == 0) return;
+
+                var seconds = Math.Max(1.0, abilities.Seconds > 0 ? abilities.Seconds : fight.DurationSeconds);
+                var updated = new List<MeterRow>(fight.Rows.Count);
+
+                foreach (var r in fight.Rows)
+                {
+                    var key = r.Name == "YOU" && localName.Length > 0 ? localName : r.Name;
+                    if (abilities.Rdps.TryGetValue(key, out var summary) && summary.RdpsDamage > 0)
+                    {
+                        updated.Add(r with
+                        {
+                            RdpsDamage = summary.RdpsDamage,
+                            Rdps = summary.RdpsDamage / seconds,
+                        });
+                    }
+                    else
+                    {
+                        updated.Add(r with
+                        {
+                            RdpsDamage = r.Damage,
+                            Rdps = r.Dps,
+                        });
+                    }
+                }
+
+                fight.RdpsRows = updated;
+                fight.RdpsReady = true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Debug($"Post-combat rDPS stamp failed: {ex.Message}");
+            }
+        });
+    }
+
     private enum Kind { Damage, Heal, Taken }
 
     private sealed class Pending
     {
         public Kind Kind;
         public AbilityLine Line = null!;
+        public string Attacker = string.Empty;
         public long Amount;
         public long HpBefore;
         public bool Crit;
         public bool DirectHit;
+        public bool GuaranteedCrit;
+        public bool GuaranteedDh;
+        public List<ActiveBuff>? ExternalBuffs;
         public DateTime At;
+    }
+
+    private sealed class TimedBuff
+    {
+        public string StatusHex = string.Empty;
+        public string Source = string.Empty;
+        public string Name = string.Empty;
+        public double FlatPct;
+        public double CritPct;
+        public double DirectHitPct;
+        public DateTime ExpiresAt;
     }
 
     private sealed class TickRow
@@ -96,6 +161,30 @@ internal static class LogReader
         public double Left;
         public bool Up = true;
     }
+
+    private sealed class GroundEntry
+    {
+        public string Source = string.Empty;
+        public DateTime AppliedAt;
+        public DateTime LastTickAt = DateTime.MinValue;
+    }
+
+    private sealed class KardiaCast
+    {
+        public string Source = string.Empty;
+        public DateTime At;
+        public bool Used;
+    }
+
+    private static readonly HashSet<string> KardiaTriggers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Dosis", "Dosis II", "Dosis III",
+        "Phlegma", "Phlegma II", "Phlegma III",
+        "Eukrasian Dosis", "Eukrasian Dosis II", "Eukrasian Dosis III",
+        "Dyskrasia", "Dyskrasia II",
+        "Toxikon", "Toxikon II",
+        "Pneuma",
+    };
 
     private static bool IsEnemy(string id) => id.Length > 0 && id[0] == '4';
 
@@ -229,12 +318,75 @@ internal static class LogReader
         var activeDots = new Dictionary<string, List<(string Source, string Status)>>(StringComparer.Ordinal);
 
         var expires = new Dictionary<(string Target, string Source, string Status), DateTime>();
+        var tickState = new Dictionary<(string Target, string Source, string Status), (DateTime LastTick, int Used)>();
 
-        bool DropThen(string target, List<(string Source, string Status)> on, string stamp)
+        var groundActive = new Dictionary<string, List<GroundEntry>>(StringComparer.OrdinalIgnoreCase);
+        var kardionOn = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var kardiaCasts = new List<KardiaCast>();
+
+        var rdps = new RdpsCalculator();
+        var allyBuffs = new Dictionary<string, List<TimedBuff>>(StringComparer.Ordinal);
+        var targetDebuffs = new Dictionary<string, List<TimedBuff>>(StringComparer.Ordinal);
+        var selfGuarantee = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        List<ActiveBuff>? SnapshotExternalBuffs(string attackerId, string attackerName, string targetId, DateTime at)
+        {
+            List<ActiveBuff>? list = null;
+
+            void Collect(Dictionary<string, List<TimedBuff>> map, string entityId)
+            {
+                if (!map.TryGetValue(entityId, out var entries) || entries.Count == 0) return;
+                for (var i = entries.Count - 1; i >= 0; i--)
+                {
+                    var b = entries[i];
+                    if (b.ExpiresAt < at)
+                    {
+                        entries.RemoveAt(i);
+                        continue;
+                    }
+                    if (b.Source == attackerName) continue;
+                    list ??= new List<ActiveBuff>(4);
+                    list.Add(new ActiveBuff(b.Source, b.Name, b.FlatPct, b.CritPct, b.DirectHitPct));
+                }
+            }
+
+            Collect(allyBuffs, attackerId);
+            Collect(targetDebuffs, targetId);
+            return list;
+        }
+
+        List<(string Source, string Status)> EligibleTicks(
+            string target, List<(string Source, string Status)> on, string stamp, Dictionary<string, int> maxMap)
         {
             var now = ParseTime(stamp);
             on.RemoveAll(a => expires.TryGetValue((target, a.Source, a.Status), out var until) && until.AddSeconds(0.5) < now);
-            return true;
+
+            var ready = new List<(string Source, string Status)>(on.Count);
+            foreach (var a in on)
+            {
+                var st = tickState.GetValueOrDefault((target, a.Source, a.Status));
+                if (st.LastTick != DateTime.MinValue && (now - st.LastTick).TotalMilliseconds <= 2700.0) continue;
+                ready.Add(a);
+            }
+
+            if (ready.Count > 1)
+            {
+                var uncapped = ready.FindAll(a =>
+                {
+                    var max = maxMap.GetValueOrDefault(a.Status, 0);
+                    if (max <= 0) return true;
+                    return tickState.GetValueOrDefault((target, a.Source, a.Status)).Used < max;
+                });
+                if (uncapped.Count > 0) ready = uncapped;
+            }
+
+            foreach (var a in ready)
+            {
+                var st = tickState.GetValueOrDefault((target, a.Source, a.Status));
+                tickState[(target, a.Source, a.Status)] = (now, st.Used + 1);
+            }
+
+            return ready;
         }
         var activeHots = new Dictionary<string, List<(string Source, string Status)>>(StringComparer.Ordinal);
 
@@ -360,6 +512,9 @@ internal static class LogReader
                 {
                     if (!used.TryGetValue(source, out var mine)) used[source] = mine = new HashSet<string>(StringComparer.Ordinal);
                     mine.Add(f[5]);
+
+                    if (KardiaTriggers.Contains(f[5]) && f[45] is "0" or "00")
+                        kardiaCasts.Add(new KardiaCast { Source = source, At = at });
                 }
 
                 var sawDamage = false;
@@ -388,6 +543,17 @@ internal static class LogReader
                         {
                             pend.Kind = Kind.Damage;
                             pend.Line = LineFor(Kind.Damage, source, f[5]);
+                            if (source != "Limit Break")
+                            {
+                                pend.Attacker = source;
+                                var notAuto = !f[5].Equals("attack", StringComparison.OrdinalIgnoreCase);
+                                var hasSelf = notAuto && selfGuarantee.TryGetValue(f[2], out var sg) ? sg : null;
+                                pend.GuaranteedCrit = RdpsBuffs.GuaranteedCritActions.Contains(f[5])
+                                    || (hasSelf is not null && hasSelf.Overlaps(RdpsBuffs.GuaranteedCritSelfStatus));
+                                pend.GuaranteedDh = RdpsBuffs.GuaranteedDhActions.Contains(f[5])
+                                    || (hasSelf is not null && hasSelf.Overlaps(RdpsBuffs.GuaranteedDhSelfStatus));
+                                pend.ExternalBuffs = SnapshotExternalBuffs(f[2], source, target, at);
+                            }
                             Hold(target, seq, pend);
                         }
                         else if (onPlayer)
@@ -475,6 +641,8 @@ internal static class LogReader
 
                             first ??= hit.At;
                             last = confirmed;
+                            if (hit.Attacker.Length > 0)
+                                rdps.RecordHit(hit.Attacker, hit.Amount, hit.Crit, hit.DirectHit, hit.GuaranteedCrit, hit.GuaranteedDh, hit.ExternalBuffs);
                         }
                     }
                 }
@@ -515,6 +683,8 @@ internal static class LogReader
                         if (hit.Amount > line.MaxHit) line.MaxHit = hit.Amount;
                         first ??= hit.At;
                         last = died;
+                        if (hit.Attacker.Length > 0)
+                            rdps.RecordHit(hit.Attacker, hit.Amount, hit.Crit, hit.DirectHit, hit.GuaranteedCrit, hit.GuaranteedDh, hit.ExternalBuffs);
                     }
 
                     pending.Remove(key);
@@ -527,11 +697,12 @@ internal static class LogReader
             }
             else if (type is "26" or "30")
             {
-                var f = raw.Split('|', 10);
+                var f = raw.Split('|', 11);
                 if (f.Length < 9) continue;
 
                 var status = f[3];
-                statusNames[f[2].TrimStart('0')] = status;
+                var statusHex = f[2].TrimStart('0');
+                statusNames[statusHex] = status;
                 var source = f[6];
                 var target = f[7];
                 var key = (target, status, source);
@@ -540,6 +711,78 @@ internal static class LogReader
 
                 var when = ParseTime(f[1]);
                 var mineStatus = players.Contains(source);
+
+                if (statusHex.Length > 0)
+                {
+                    if (mineStatus && RdpsBuffs.ByStatusId.TryGetValue(statusHex, out var bspec))
+                    {
+                        var map = bspec.OnTarget ? targetDebuffs : allyBuffs;
+                        if (type is "26")
+                        {
+                            var dur = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var d0) && d0 > 0 ? d0 : 0;
+                            var exp = dur > 0 ? when.AddSeconds(dur + 0.5) : DateTime.MaxValue;
+                            var flat = RdpsBuffs.ResolveFlatPct(bspec, f.Length > 9 ? f[9] : string.Empty);
+
+                            if (!map.TryGetValue(target, out var blist))
+                                map[target] = blist = new List<TimedBuff>(2);
+                            blist.RemoveAll(b => b.StatusHex.Equals(statusHex, StringComparison.OrdinalIgnoreCase) && b.Source == source);
+                            blist.Add(new TimedBuff
+                            {
+                                StatusHex = statusHex,
+                                Source = source,
+                                Name = bspec.Name,
+                                FlatPct = flat,
+                                CritPct = bspec.CritPct,
+                                DirectHitPct = bspec.DirectHitPct,
+                                ExpiresAt = exp,
+                            });
+                        }
+                        else if (map.TryGetValue(target, out var blist))
+                        {
+                            blist.RemoveAll(b => b.StatusHex.Equals(statusHex, StringComparison.OrdinalIgnoreCase) && b.Source == source);
+                        }
+                    }
+
+                    if (RdpsBuffs.GuaranteedCritSelfStatus.Contains(statusHex) || RdpsBuffs.GuaranteedDhSelfStatus.Contains(statusHex))
+                    {
+                        if (type is "26")
+                        {
+                            if (!selfGuarantee.TryGetValue(target, out var sg))
+                                selfGuarantee[target] = sg = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            sg.Add(statusHex);
+                        }
+                        else if (selfGuarantee.TryGetValue(target, out var sg))
+                        {
+                            sg.Remove(statusHex);
+                        }
+                    }
+                }
+
+                if (mineStatus && statusHex.Length > 0)
+                {
+                    if (type is "26")
+                    {
+                        if (!groundActive.TryGetValue(statusHex, out var glist))
+                            groundActive[statusHex] = glist = new List<GroundEntry>();
+                        glist.RemoveAll(g => g.Source == source);
+                        glist.Add(new GroundEntry { Source = source, AppliedAt = when });
+
+                        if (statusHex.Equals("A2D", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!kardionOn.TryGetValue(target, out var sages))
+                                kardionOn[target] = sages = new HashSet<string>(StringComparer.Ordinal);
+                            sages.Add(source);
+                        }
+                    }
+                    else
+                    {
+                        if (groundActive.TryGetValue(statusHex, out var glist))
+                            glist.RemoveAll(g => g.Source == source);
+
+                        if (statusHex.Equals("A2D", StringComparison.OrdinalIgnoreCase) && kardionOn.TryGetValue(target, out var sages))
+                            sages.Remove(source);
+                    }
+                }
 
                 if (ShieldStatus.Is(f[2], status) && !IsEnemy(target))
                 {
@@ -598,6 +841,7 @@ internal static class LogReader
                     {
                         var lasts = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var dur) && dur > 0 ? dur : 0;
                         expires[(target, source, status)] = lasts > 0 ? when.AddSeconds(lasts) : DateTime.MaxValue;
+                        tickState[(target, source, status)] = (DateTime.MinValue, 0);
                     }
 
                     if (isDot) Track(activeDots, target, source, status, add: true);
@@ -629,10 +873,56 @@ internal static class LogReader
                 var effective = dot ? amount : Math.Clamp(ParseLong(f[8]) - ParseLong(f[7]), 0, amount);
                 hpNow[target] = ParseLong(f[7]) + (dot ? -amount : effective);
 
-                if (f[5] != "0" && statusNames.TryGetValue(f[5].TrimStart('0'), out var named))
+                var tickStatusHex = f[5].TrimStart('0');
+                if (f[5] != "0" && statusNames.TryGetValue(tickStatusHex, out var named))
                 {
                     var caster = names.GetValueOrDefault(f[17], string.Empty);
                     tickingAlone.Add(named);
+
+                    if (!players.Contains(caster))
+                    {
+                        var tickAt = ParseTime(f[1]);
+                        if (tickStatusHex.Equals("A2C", StringComparison.OrdinalIgnoreCase)
+                            && kardionOn.TryGetValue(target, out var sages) && sages.Count > 0)
+                        {
+                            KardiaCast? match = null;
+                            foreach (var kc in kardiaCasts)
+                            {
+                                if (kc.Used || !sages.Contains(kc.Source)) continue;
+                                var age = (tickAt - kc.At).TotalMilliseconds;
+                                if (age is >= -100.0 and < 3000.0)
+                                {
+                                    match = kc;
+                                    break;
+                                }
+                            }
+                            if (match is not null)
+                            {
+                                match.Used = true;
+                                caster = match.Source;
+                            }
+                        }
+                        else if (groundActive.TryGetValue(tickStatusHex, out var glist) && glist.Count > 0)
+                        {
+                            GroundEntry? best = null;
+                            var bestWait = double.MinValue;
+                            foreach (var g in glist)
+                            {
+                                var refTime = g.LastTickAt == DateTime.MinValue ? g.AppliedAt.AddSeconds(-3.0) : g.LastTickAt;
+                                var wait = (tickAt - refTime).TotalMilliseconds;
+                                if (wait > bestWait)
+                                {
+                                    bestWait = wait;
+                                    best = g;
+                                }
+                            }
+                            if (best is not null)
+                            {
+                                best.LastTickAt = tickAt;
+                                caster = best.Source;
+                            }
+                        }
+                    }
 
                     if (players.Contains(caster) && (dot ? IsEnemy(target) : !IsEnemy(target)))
                     {
@@ -656,8 +946,12 @@ internal static class LogReader
                 {
                     if (IsEnemy(target))
                     {
-                        if (activeDots.TryGetValue(target, out var on) && DropThen(target, on, f[1]) && on.Count > 0)
-                            dots.Add(new TickRow { Active = new List<(string, string)>(on), Amount = amount, Effective = amount });
+                        if (activeDots.TryGetValue(target, out var on))
+                        {
+                            var ready = EligibleTicks(target, on, f[1], DotPotency.MaxTicks);
+                            if (ready.Count > 0)
+                                dots.Add(new TickRow { Active = ready, Amount = amount, Effective = amount });
+                        }
                     }
                     else if (players.Contains(f[3]))
                     {
@@ -669,8 +963,12 @@ internal static class LogReader
                 }
                 else if (f[4] == "HoT" && !IsEnemy(target))
                 {
-                    if (activeHots.TryGetValue(target, out var on) && DropThen(target, on, f[1]) && on.Count > 0)
-                        hots.Add(new TickRow { Active = new List<(string, string)>(on), Amount = amount, Effective = effective });
+                    if (activeHots.TryGetValue(target, out var on))
+                    {
+                        var ready = EligibleTicks(target, on, f[1], HotPotency.MaxTicks);
+                        if (ready.Count > 0)
+                            hots.Add(new TickRow { Active = ready, Amount = amount, Effective = effective });
+                    }
                 }
             }
         }
@@ -740,6 +1038,8 @@ internal static class LogReader
         foreach (var table in new[] { result.Damage, result.Healing, result.Taken })
             foreach (var list in table.Values)
                 list.Sort((a, b) => b.Amount.CompareTo(a.Amount));
+
+        result.Rdps = rdps.Compute(result.Damage);
 
         if (recorded.Count > 0 || fight.RecordingFile.Length > 0)
             result.Recording = $"recording: {recorded.Count} readings, {recordingRises} rises the log hadn't shown yet, {ownerOf.Count} owners known";

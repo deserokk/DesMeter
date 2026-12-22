@@ -41,7 +41,7 @@ internal sealed class MeterWindow : Window
 
     private Snapshot? viewOf;
     private Metric viewMetric;
-    private bool viewPets, viewShowLb, viewCountLb, viewTeams;
+    private bool viewPets, viewShowLb, viewCountLb, viewTeams, viewRdpsReady;
     private float viewBrightness;
     private double viewMax, viewDenominator, viewRate;
 
@@ -426,10 +426,14 @@ internal sealed class MeterWindow : Window
         }
 
         var metric = this.Settings.Metric;
+        if (metric == Metric.Rdps && !snap.RdpsReady && !snap.RdpsQueued
+            && !Plugin.Condition[ConditionFlag.InCombat] && !snap.Pvp && snap.Title != "Overall")
+            LogReader.StampRdpsAsync(snap, this.link.LocalName);
+
         var title = string.IsNullOrEmpty(snap.Title) ? "Encounter" : snap.Title;
 
         if (this.pinned is not null) title = $"{snap.CapturedAt:HH:mm}  {title}";
-        if (Label(metric) is { Length: > 0 } what) title += $"  ·  {what}";
+        if (Label(metric, snap.RdpsReady) is { Length: > 0 } what) title += $"  ·  {what}";
 
         this.Rebuild(snap, metric);
         var caption = $"{Format.Short(this.viewRate)}  ·  {snap.Duration}";
@@ -498,8 +502,9 @@ internal sealed class MeterWindow : Window
         }
     }
 
-    private static string Label(Metric metric) => metric switch
+    private static string Label(Metric metric, bool rdpsReady) => metric switch
     {
+        Metric.Rdps => rdpsReady ? "rDPS" : "rDPS · live",
         Metric.Healing => "Healing",
         Metric.DamageTaken => "Damage taken",
         Metric.HealingTaken => "Healing taken",
@@ -508,6 +513,7 @@ internal sealed class MeterWindow : Window
 
     private static double Value(MeterRow row, Metric metric) => metric switch
     {
+        Metric.Rdps => row.RdpsDamage > 0 ? row.RdpsDamage : row.Damage,
         Metric.Healing => row.Healed,
         Metric.DamageTaken => row.DamageTaken,
         Metric.HealingTaken => row.HealsTaken,
@@ -518,6 +524,7 @@ internal sealed class MeterWindow : Window
     {
         if (ReferenceEquals(this.viewOf, snap)
             && this.viewMetric == this.Settings.Metric
+            && this.viewRdpsReady == snap.RdpsReady
             && this.viewPets == this.config.CombinePets
             && this.viewShowLb == this.Settings.ShowLimitBreak
             && this.viewCountLb == this.Settings.CountLimitBreak
@@ -527,6 +534,7 @@ internal sealed class MeterWindow : Window
 
         this.viewOf = snap;
         this.viewMetric = this.Settings.Metric;
+        this.viewRdpsReady = snap.RdpsReady;
         this.viewPets = this.config.CombinePets;
         this.viewShowLb = this.Settings.ShowLimitBreak;
         this.viewCountLb = this.Settings.CountLimitBreak;
@@ -535,19 +543,22 @@ internal sealed class MeterWindow : Window
 
         this.view.Clear();
 
+        var sourceRows = metric == Metric.Rdps && snap.RdpsReady && snap.RdpsRows is { } stamped
+            ? stamped
+            : snap.Rows;
+
         this.viewDenominator = 0;
         this.viewRate = metric switch
         {
             Metric.Healing => snap.RaidHps,
-            Metric.Damage => snap.RaidDps,
-
+            Metric.Damage or Metric.Rdps => snap.RaidDps,
             _ => 0,
         };
 
         if (!this.Settings.CountLimitBreak
-            && snap.Rows.FirstOrDefault(r => IsLimitBreak(r.Name)) is { } limitBreak)
+            && sourceRows.FirstOrDefault(r => IsLimitBreak(r.Name)) is { } limitBreak)
         {
-            foreach (var r in snap.Rows)
+            foreach (var r in sourceRows)
                 if (!IsLimitBreak(r.Name))
                     this.viewDenominator += Value(r, metric);
 
@@ -555,10 +566,12 @@ internal sealed class MeterWindow : Window
                 this.viewRate -= Value(limitBreak, metric) / snap.DurationSeconds;
         }
 
-        if (metric is Metric.DamageTaken or Metric.HealingTaken)
+        if (metric is Metric.DamageTaken or Metric.HealingTaken || (metric == Metric.Rdps && snap.RdpsReady))
         {
             this.viewDenominator = 0;
-            foreach (var r in snap.Rows) this.viewDenominator += Value(r, metric);
+            foreach (var r in sourceRows)
+                if (this.Settings.CountLimitBreak || !IsLimitBreak(r.Name))
+                    this.viewDenominator += Value(r, metric);
 
             if (snap.DurationSeconds > 0)
                 this.viewRate = this.viewDenominator / snap.DurationSeconds;
@@ -566,7 +579,7 @@ internal sealed class MeterWindow : Window
 
         var denominator = this.viewDenominator;
 
-        var rows = this.Combine(snap.Rows)
+        var rows = this.Combine(sourceRows)
                        .Where(r => this.Settings.ShowLimitBreak || !IsLimitBreak(r.Name))
                        .OrderByDescending(r => Value(r, metric));
 
@@ -580,6 +593,7 @@ internal sealed class MeterWindow : Window
             var total = Value(row, metric);
             var rate = metric switch
             {
+                Metric.Rdps => row.Rdps > 0 ? row.Rdps : row.Dps,
                 Metric.Healing => row.Hps,
                 Metric.Damage => row.Dps,
                 _ => 0,
@@ -590,7 +604,7 @@ internal sealed class MeterWindow : Window
                 : metric switch
                 {
                     Metric.Healing => row.HealedPct,
-                    Metric.Damage => row.DamagePct,
+                    Metric.Damage or Metric.Rdps => row.DamagePct,
                     _ => 0,
                 };
 
@@ -677,6 +691,7 @@ internal sealed class MeterWindow : Window
     private static readonly (string Label, Metric Metric)[] Displays =
     {
         ("Damage Done", Metric.Damage),
+        ("rDPS (Beta)", Metric.Rdps),
         ("Healing Done", Metric.Healing),
         ("Damage Taken", Metric.DamageTaken),
         ("Healing Taken", Metric.HealingTaken),

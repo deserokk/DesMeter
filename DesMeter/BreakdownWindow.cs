@@ -298,23 +298,36 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
     }
 
-    private enum View { Damage, Healing, Taken }
+    private enum View { Damage, Rdps, Healing, Taken }
 
     private View view = View.Damage;
 
     private static readonly (View View, string Label)[] Pies =
     {
         (View.Damage, "Damage done"),
+        (View.Rdps, "rDPS (Beta)"),
         (View.Healing, "Healing done"),
         (View.Taken, "Damage taken"),
     };
 
-    private static double ValueOf(MeterRow row, View view) => view switch
+    private double ValueOf(MeterRow row, View view)
     {
-        View.Healing => row.Healed,
-        View.Taken => row.DamageTaken,
-        _ => row.Damage,
-    };
+        if (view == View.Rdps)
+        {
+            if (this.abilities is { IsCompletedSuccessfully: true } t
+                && t.Result.Rdps.TryGetValue(this.Display(row.Name), out var s)
+                && s.RdpsDamage > 0)
+                return s.RdpsDamage;
+            return row.Damage;
+        }
+
+        return view switch
+        {
+            View.Healing => row.Healed,
+            View.Taken => row.DamageTaken,
+            _ => row.Damage,
+        };
+    }
 
     private string Display(string name)
     {
@@ -376,15 +389,220 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
         Chrome.EndCard();
 
+        this.DrawRdpsCard(row);
+
         Chrome.BeginCard();
         this.DrawPies(snap, row.Name);
         Chrome.EndCard();
 
         Chrome.BeginCard();
-        Chrome.SectionLabel(Pies[(int)this.view].Label);
+        Chrome.SectionLabel(this.view == View.Rdps ? "Party rDPS" : Pies[(int)this.view].Label);
+        if (this.view == View.Rdps)
+        {
+            ImGui.SameLine(0f, 10f * Chrome.Scale);
+            using (Chrome.PushLabelFont())
+                ImGui.TextColored(Neon.Amber, "Beta: Might be slightly different from FFLogs");
+        }
         ImGui.Spacing();
-        this.DrawAbilities(snap, row);
+        if (this.view == View.Rdps)
+            this.DrawPartyRdps(snap);
+        else
+            this.DrawAbilities(snap, row);
         Chrome.EndCard();
+    }
+
+    private void DrawRdpsCard(MeterRow row)
+    {
+        if (this.abilities is null || !this.abilities.IsCompletedSuccessfully) return;
+
+        var fight = this.abilities.Result;
+        if (fight.Problem is not null || fight.Seconds <= 0) return;
+
+        var name = this.Display(row.Name);
+        if (!fight.Rdps.TryGetValue(name, out var rdps)) return;
+
+        var seconds = Math.Max(1.0, fight.Seconds);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("rDPS");
+
+        ImGui.SameLine(0f, 10f * Chrome.Scale);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Amber, "Beta: Might be slightly different from FFLogs");
+
+        ImGui.Dummy(new Vector2(0f, 4f * Chrome.Scale));
+
+        if (ImGui.BeginTable("##rdps_stats", 4, ImGuiTableFlags.SizingStretchSame))
+        {
+            this.Stat("rDPS", Format.Short(rdps.RdpsDamage / seconds));
+            this.Stat("rDPS Total", Format.Short(rdps.RdpsDamage));
+            this.Stat("Buffs Given", rdps.BuffsGiven > 0 ? $"+{Format.Short(rdps.BuffsGiven)}" : "-");
+            this.Stat("Buffs Received", rdps.BuffsReceived > 0 ? $"-{Format.Short(rdps.BuffsReceived)}" : "-");
+            ImGui.EndTable();
+        }
+
+        if (rdps.ByBuffGiven.Count > 0)
+        {
+            ImGui.Dummy(new Vector2(0f, 6f * Chrome.Scale));
+            Chrome.SectionLabel("Buff Contributions Given");
+            ImGui.Spacing();
+
+            var ordered = new List<KeyValuePair<string, double>>(rdps.ByBuffGiven);
+            ordered.Sort((a, b) => b.Value.CompareTo(a.Value));
+
+            const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
+            if (ImGui.BeginTable("##rdps_buffs", 4, flags))
+            {
+                var ts = Chrome.TextScale;
+                ImGui.TableSetupColumn("Buff", ImGuiTableColumnFlags.WidthStretch, 1.5f);
+                ImGui.TableSetupColumn("Damage Added", ImGuiTableColumnFlags.WidthFixed, 110f * ts);
+                ImGui.TableSetupColumn("rDPS Added", ImGuiTableColumnFlags.WidthFixed, 96f * ts);
+                ImGui.TableSetupColumn("Share", ImGuiTableColumnFlags.WidthFixed, 68f * ts);
+                ImGui.TableHeadersRow();
+
+                foreach (var (buffName, dmg) in ordered)
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    ImGui.TextUnformatted(buffName);
+                    ImGui.TableNextColumn();
+                    RightAligned(Short(dmg));
+                    ImGui.TableNextColumn();
+                    RightAligned($"{dmg / seconds:N1}");
+                    ImGui.TableNextColumn();
+                    RightAligned(rdps.BuffsGiven > 0 ? $"{dmg / rdps.BuffsGiven * 100:N1}%" : "-");
+                }
+
+                ImGui.EndTable();
+            }
+        }
+
+        Chrome.EndCard();
+    }
+
+    private void DrawPartyRdps(Snapshot snap)
+    {
+        if (this.abilities is null)
+        {
+            ImGui.TextColored(Neon.Dim, snap.Title == "Overall"
+                ? "rDPS is per pull. Open a single fight from the segment list."
+                : this.noLog);
+            return;
+        }
+
+        if (!this.abilities.IsCompleted)
+        {
+            ImGui.TextColored(Neon.Dim, "Reading the log...");
+            return;
+        }
+
+        if (this.abilities.IsFaulted || this.abilities.IsCanceled)
+        {
+            ImGui.TextColored(Neon.Red, "Couldn't read the log for this fight.");
+            return;
+        }
+
+        var fight = this.abilities.Result;
+        if (fight.Problem is { } problem)
+        {
+            ImGui.TextColored(Neon.Dim, problem);
+            return;
+        }
+
+        var seconds = Math.Max(1.0, fight.Seconds);
+        var entries = new List<(MeterRow Row, RdpsSummary Summary)>(snap.Rows.Count);
+        var totalRdps = 0d;
+        var biggest = 0d;
+
+        foreach (var r in snap.Rows)
+        {
+            var disp = this.Display(r.Name);
+            var sum = fight.Rdps.TryGetValue(disp, out var found)
+                ? found
+                : new RdpsSummary { RawDamage = r.Damage };
+            entries.Add((r, sum));
+            totalRdps += Math.Max(0, sum.RdpsDamage);
+            biggest = Math.Max(biggest, sum.RdpsDamage);
+        }
+
+        entries.Sort((a, b) => b.Summary.RdpsDamage.CompareTo(a.Summary.RdpsDamage));
+
+        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX;
+        if (!ImGui.BeginTable("##party_rdps", 6, flags)) return;
+
+        var ts = Chrome.TextScale;
+        var s = Chrome.Scale;
+        ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+        ImGui.TableSetupColumn("rDPS", ImGuiTableColumnFlags.WidthStretch, 1.35f);
+        ImGui.TableSetupColumn("Raw DPS", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
+        ImGui.TableSetupColumn("Given", ImGuiTableColumnFlags.WidthFixed, 78f * ts);
+        ImGui.TableSetupColumn("Received", ImGuiTableColumnFlags.WidthFixed, 78f * ts);
+        ImGui.TableSetupColumn("Share", ImGuiTableColumnFlags.WidthFixed, 60f * ts);
+        ImGui.TableHeadersRow();
+
+        var dl = ImGui.GetWindowDrawList();
+        var lineH = ImGui.GetTextLineHeight();
+
+        foreach (var (r, sum) in entries)
+        {
+            var colour = this.ColourOf(r);
+            var isSelected = r.Name == this.who;
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            var at = ImGui.GetCursorScreenPos();
+            var w = ImGui.GetContentRegionAvail().X;
+            JobIcons.Draw(r.Job, at, lineH);
+            Chrome.TextAt(new Vector2(at.X + lineH + 6f * s, at.Y),
+                          Chrome.Fit(this.Display(r.Name), MathF.Max(20f, w - lineH - 8f * s)),
+                          isSelected ? Neon.Accent : Neon.Body);
+            if (ImGui.InvisibleButton($"##rdps_row_{r.Name}", new Vector2(w, lineH)))
+                this.who = r.Name;
+
+            ImGui.TableNextColumn();
+            {
+                var cell = ImGui.GetCursorScreenPos();
+                var room = ImGui.GetContentRegionAvail().X;
+                var valText = $"{sum.RdpsDamage / seconds:N1}";
+                var valW = ImGui.CalcTextSize(valText).X;
+                var barRoom = MathF.Max(0f, room - valW - 10f * s);
+                var barLen = biggest > 0 ? barRoom * (float)(Math.Max(0, sum.RdpsDamage) / biggest) : 0f;
+                var barH = lineH * 0.62f;
+                var barTop = cell.Y + (lineH - barH) * 0.5f;
+
+                if (barLen > 0)
+                    dl.AddRectFilled(new Vector2(cell.X, barTop), new Vector2(cell.X + barLen, barTop + barH),
+                                     Neon.U(colour), 2f * s);
+                Chrome.TextAt(new Vector2(cell.X + room - valW, cell.Y), valText, Neon.Body);
+                ImGui.Dummy(new Vector2(room, lineH));
+            }
+
+            ImGui.TableNextColumn();
+            RightAligned($"{sum.RawDamage / seconds:N1}");
+
+            ImGui.TableNextColumn();
+            if (sum.BuffsGiven > 0)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, Neon.Green);
+                RightAligned($"+{Short(sum.BuffsGiven)}");
+                ImGui.PopStyleColor();
+            }
+            else RightAligned("-");
+
+            ImGui.TableNextColumn();
+            if (sum.BuffsReceived > 0)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, Neon.Dim);
+                RightAligned($"-{Short(sum.BuffsReceived)}");
+                ImGui.PopStyleColor();
+            }
+            else RightAligned("-");
+
+            ImGui.TableNextColumn();
+            RightAligned(totalRdps > 0 ? $"{sum.RdpsDamage / totalRdps * 100:N1}%" : "-");
+        }
+
+        ImGui.EndTable();
     }
 
     private void DrawPies(Snapshot snap, string highlight)
@@ -394,22 +612,23 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var origin = ImGui.GetCursorScreenPos();
         var width = Chrome.CardInnerWidth;
 
-        var gap = 42f * s;
-        var radius = MathF.Min(68f * s, MathF.Max(28f * s, (width - gap * 2f) / 6f));
+        var count = Pies.Length;
+        var gap = 28f * s;
+        var radius = MathF.Min(60f * s, MathF.Max(26f * s, (width - gap * (count - 1)) / (count * 2f)));
         var labelHeight = 24f * s;
-        var rowWidth = radius * 6f + gap * 2f;
+        var rowWidth = radius * count * 2f + gap * (count - 1);
         var left = origin.X + (width - rowWidth) * 0.5f;
 
-        for (var i = 0; i < Pies.Length; i++)
+        for (var i = 0; i < count; i++)
         {
             var (view, label) = Pies[i];
             var centre = new Vector2(left + radius + i * (radius * 2f + gap), origin.Y + radius + 6f * s);
             var selected = view == this.view;
 
             var total = 0d;
-            foreach (var r in snap.Rows) total += Math.Max(0, ValueOf(r, view));
+            foreach (var r in snap.Rows) total += Math.Max(0, this.ValueOf(r, view));
 
-            var hovered = PieHit(snap, view, centre, radius, total, out var inside);
+            var hovered = this.PieHit(snap, view, centre, radius, total, out var inside);
 
             if (total <= 0)
             {
@@ -421,7 +640,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
                 foreach (var r in snap.Rows)
                 {
-                    var value = ValueOf(r, view);
+                    var value = this.ValueOf(r, view);
                     if (value <= 0) continue;
 
                     var sweep = (float)(value / total) * MathF.PI * 2f;
@@ -463,7 +682,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
             {
                 ImGui.BeginTooltip();
                 ImGui.TextUnformatted(this.Display(over.Name));
-                ImGui.TextColored(Neon.Dim, $"{Format.Short(ValueOf(over, view))}   {ValueOf(over, view) / total * 100:N1}% of {label.ToLowerInvariant()}");
+                ImGui.TextColored(Neon.Dim, $"{Format.Short(this.ValueOf(over, view))}   {this.ValueOf(over, view) / total * 100:N1}% of {label.ToLowerInvariant()}");
                 ImGui.EndTooltip();
             }
 
@@ -477,7 +696,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         ImGui.Dummy(new Vector2(width, radius * 2f + 12f * s + labelHeight));
     }
 
-    private static string? PieHit(Snapshot snap, View view, Vector2 centre, float radius, double total, out bool inside)
+    private string? PieHit(Snapshot snap, View view, Vector2 centre, float radius, double total, out bool inside)
     {
         inside = false;
         if (!ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows)) return null;
@@ -495,7 +714,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         foreach (var r in snap.Rows)
         {
-            var value = ValueOf(r, view);
+            var value = this.ValueOf(r, view);
             if (value <= 0) continue;
 
             var sweep = (float)(value / total) * MathF.PI * 2f;

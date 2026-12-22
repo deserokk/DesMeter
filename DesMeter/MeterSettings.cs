@@ -11,6 +11,8 @@ internal enum Metric
     DamageTaken,
 
     HealingTaken,
+
+    Rdps,
 }
 
 [Serializable]

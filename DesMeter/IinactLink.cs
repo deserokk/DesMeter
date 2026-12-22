@@ -28,6 +28,10 @@ internal sealed record MeterRow(
     public string MaxHit { get; init; } = string.Empty;
 
     public int Team { get; init; } = -1;
+
+    public double RdpsDamage { get; init; }
+
+    public double Rdps { get; init; }
 }
 
 internal sealed class Snapshot
@@ -59,6 +63,15 @@ internal sealed class Snapshot
     public double TotalDamage;
 
     public List<MeterRow> Rows = new();
+
+    [Newtonsoft.Json.JsonIgnore]
+    internal volatile List<MeterRow>? RdpsRows;
+
+    [Newtonsoft.Json.JsonIgnore]
+    internal volatile bool RdpsReady;
+
+    [Newtonsoft.Json.JsonIgnore]
+    internal volatile bool RdpsQueued;
 }
 
 internal sealed class IinactLink : IDisposable

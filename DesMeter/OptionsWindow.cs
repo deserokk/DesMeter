@@ -46,6 +46,7 @@ internal sealed class OptionsWindow : Window
     private static readonly (Metric Metric, string Label)[] Metrics =
     {
         (Metric.Damage,       "Damage Done"),
+        (Metric.Rdps,         "rDPS (Beta)"),
         (Metric.Healing,      "Healing Done"),
         (Metric.DamageTaken,  "Damage Taken"),
         (Metric.HealingTaken, "Healing Taken"),

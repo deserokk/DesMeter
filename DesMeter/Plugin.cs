@@ -39,6 +39,8 @@ public sealed class Plugin : IDalamudPlugin
     private readonly Dictionary<uint, uint> enemyHp = new();
     private DateTime nextHpScan = DateTime.MinValue;
     private DateTime lastEnemyHit = DateTime.MinValue;
+    private bool wasInCombat;
+    private DateTime pendingRdpsAt = DateTime.MinValue;
 
     internal static Fonts Typeface { get; } = new();
 
@@ -131,6 +133,19 @@ public sealed class Plugin : IDalamudPlugin
         Teams.Scan();
         this.WatchToggleKey();
         var inCombat = Condition[ConditionFlag.InCombat];
+        if (this.wasInCombat && !inCombat)
+            this.pendingRdpsAt = DateTime.UtcNow.AddMilliseconds(1500);
+        else if (inCombat)
+            this.pendingRdpsAt = DateTime.MinValue;
+        this.wasInCombat = inCombat;
+
+        if (this.pendingRdpsAt != DateTime.MinValue && DateTime.UtcNow >= this.pendingRdpsAt)
+        {
+            this.pendingRdpsAt = DateTime.MinValue;
+            if (this.link.Current is { } finished && this.meters.Exists(m => m.Settings.Metric == Metric.Rdps))
+                LogReader.StampRdpsAsync(finished, this.link.LocalName);
+        }
+
         this.recorder.Tick(inCombat, PvpMatch);
         this.ScanEnemies(inCombat);
         this.link.Watch(inCombat, this.lastEnemyHit);
