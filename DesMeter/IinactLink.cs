@@ -232,7 +232,22 @@ internal sealed class IinactLink : IDisposable
 
             var shown = this.History.Observe(snapshot);
 
-            if (HasAnything(shown) || this.Current is null) this.Current = shown;
+            if (HasAnything(shown) || this.Current is null)
+            {
+
+                if (this.Current is { } prev
+                    && (prev.RdpsReady || prev.RdpsQueued)
+                    && prev.StartedAt == shown.StartedAt
+                    && prev.DurationSeconds == shown.DurationSeconds
+                    && prev.Rows.Count == shown.Rows.Count
+                    && Math.Abs(prev.TotalDamage - shown.TotalDamage) < 0.5
+                    && string.Equals(prev.Title, shown.Title, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                this.Current = shown;
+            }
         }
         catch (Exception ex)
         {
