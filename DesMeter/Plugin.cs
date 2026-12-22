@@ -83,6 +83,22 @@ public sealed class Plugin : IDalamudPlugin
             return map;
         };
 
+        LogReader.ActionDamageKinds = () =>
+        {
+            var map = new Dictionary<uint, DamageKind>();
+            foreach (var a in Data.GetExcelSheet<Lumina.Excel.Sheets.Action>())
+            {
+                var k = a.AttackType.RowId switch
+                {
+                    1 or 2 or 3 => DamageKind.Physical,
+                    5 => DamageKind.Magical,
+                    _ => DamageKind.Unknown,
+                };
+                if (k != DamageKind.Unknown) map[a.RowId] = k;
+            }
+            return map;
+        };
+
         ShieldStatus.Source = () => System.Linq.Enumerable.Select(
             Data.GetExcelSheet<Lumina.Excel.Sheets.Status>(),
             s => (s.RowId, s.Name.ExtractText(), s.Description.ExtractText()));

@@ -20,6 +20,8 @@ internal sealed class BreakdownWindow : Window, IDisposable
     private Snapshot? snapshot;
     private string who = string.Empty;
     private bool minimized;
+    private bool restoredGeometry;
+    private bool geometryDirty;
 
     private readonly Dictionary<string, Vector4> colours = new(StringComparer.Ordinal);
     private Snapshot? coloursFor;
@@ -85,6 +87,24 @@ internal sealed class BreakdownWindow : Window, IDisposable
     {
         Neon.Push();
         this.scaler.PreDraw(this.minimized);
+
+        if (!this.restoredGeometry && !this.minimized)
+        {
+            this.restoredGeometry = true;
+            if (this.config.BreakdownWindowSize.X >= 400f && this.config.BreakdownWindowSize.Y >= 300f)
+                ImGui.SetNextWindowSize(this.config.BreakdownWindowSize, ImGuiCond.Always);
+            if (this.config.BreakdownWindowPos.X > 0f || this.config.BreakdownWindowPos.Y > 0f)
+                ImGui.SetNextWindowPos(this.config.BreakdownWindowPos, ImGuiCond.Always);
+        }
+    }
+
+    public override void OnClose()
+    {
+        if (this.geometryDirty)
+        {
+            this.geometryDirty = false;
+            this.config.Save();
+        }
     }
 
     public override void PostDraw() => Neon.Pop();
@@ -95,6 +115,23 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
         this.scaler.Record(size, this.minimized);
+
+        if (!this.minimized && size.X >= 400f && size.Y >= 300f)
+        {
+            if (Vector2.DistanceSquared(this.config.BreakdownWindowSize, size) > 4f
+                || Vector2.DistanceSquared(this.config.BreakdownWindowPos, pos) > 4f)
+            {
+                this.config.BreakdownWindowSize = size;
+                this.config.BreakdownWindowPos = pos;
+                this.geometryDirty = true;
+            }
+            else if (this.geometryDirty && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                this.geometryDirty = false;
+                this.config.Save();
+            }
+        }
+
         Chrome.PaintShell(pos, size);
 
         if (this.minimized)
@@ -298,7 +335,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
     }
 
-    private enum View { Damage, Rdps, Healing, Taken }
+    private enum View { Damage, Rdps, Healing, Mitigation, Taken }
 
     private View view = View.Damage;
 
@@ -307,6 +344,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         (View.Damage, "Damage done"),
         (View.Rdps, "rDPS (Beta)"),
         (View.Healing, "Healing done"),
+        (View.Mitigation, "Mitigation"),
         (View.Taken, "Damage taken"),
     };
 
@@ -318,6 +356,18 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 && t.Result.Rdps.TryGetValue(this.Display(row.Name), out var s))
                 return Math.Max(0, row.Damage + s.BuffsGiven - s.BuffsReceived);
             return row.Damage;
+        }
+
+        if (view == View.Mitigation)
+        {
+            if (this.abilities is { IsCompletedSuccessfully: true } t
+                && t.Result.Mitigation.TryGetValue(this.Display(row.Name), out var list))
+            {
+                var sum = 0d;
+                foreach (var l in list) sum += l.Amount;
+                return sum;
+            }
+            return 0;
         }
 
         return view switch
@@ -994,6 +1044,14 @@ internal sealed class BreakdownWindow : Window, IDisposable
         new("Avg Hit", 96f, (l, _, _) => Short(l.Direct / Hits(l))),
     };
 
+    private static readonly Column[] MitigationColumns =
+    {
+        new("Casts", 44f, (l, _, _) => Count(l.Casts)),
+        new("Hits", 56f, (l, _, _) => l.Hits.ToString()),
+        new("Avg Saved", 96f, (l, _, _) => l.Hits > 0 ? Short(l.Direct / Hits(l)) : "-"),
+        new("Uptime %", 68f, (l, _, sec) => l.Uptime <= 0 ? "-" : $"{l.Uptime / sec * 100:N2}%"),
+    };
+
     private static double Casts(AbilityLine l) => Math.Max(1, l.Casts);
     private static double Hits(AbilityLine l) => Math.Max(1, l.Hits);
     private static string Count(int n) => n > 0 ? n.ToString() : "-";
@@ -1037,6 +1095,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var (table, columns, rate, note) = this.view switch
         {
             View.Healing => (fight.Healing, HealingColumns, "HPS", "*Ticks and shields are estimated"),
+            View.Mitigation => (fight.Mitigation, MitigationColumns, "MPS", "Damage prevented by % mitigations (multiplicative marginal split)"),
             View.Taken => (fight.Taken, TakenColumns, "DTPS", string.Empty),
             _ => (fight.Damage, DamageColumns, "DPS", "*DoT ticks are estimated"),
         };

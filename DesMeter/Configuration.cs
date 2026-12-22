@@ -27,6 +27,9 @@ internal sealed class Configuration : IPluginConfiguration
 
     public float UiScale { get; set; } = 1.0f;
 
+    public Vector2 BreakdownWindowSize { get; set; }
+    public Vector2 BreakdownWindowPos { get; set; }
+
     public const int MaxWindows = 5;
 
     public int NextWindowId { get; set; } = 1;

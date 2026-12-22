@@ -41,6 +41,7 @@ internal sealed class FightAbilities
     public readonly Dictionary<string, List<AbilityLine>> Damage = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Healing = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Taken = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, List<AbilityLine>> Mitigation = new(StringComparer.Ordinal);
     public Dictionary<string, RdpsSummary> Rdps = new(StringComparer.Ordinal);
 
     public Dictionary<string, double> GcdUptime = new(StringComparer.Ordinal);
@@ -72,6 +73,19 @@ internal static class LogReader
     internal static Func<Dictionary<uint, (float CastSec, float RecastSec)>>? GcdActions;
 
     private static Dictionary<uint, (float CastSec, float RecastSec)>? gcdActions;
+
+    internal static Func<Dictionary<uint, DamageKind>>? ActionDamageKinds;
+
+    private static Dictionary<uint, DamageKind>? actionDamageKinds;
+
+    private static DamageKind GetDamageKind(string idHex)
+    {
+        actionDamageKinds ??= ActionDamageKinds?.Invoke() ?? new Dictionary<uint, DamageKind>();
+        return uint.TryParse(idHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id)
+            && actionDamageKinds.TryGetValue(id, out var kind)
+            ? kind
+            : DamageKind.Unknown;
+    }
 
     private static bool TryGetGcd(string idHex, out (float CastSec, float RecastSec) info)
     {
@@ -143,7 +157,7 @@ internal static class LogReader
         });
     }
 
-    private enum Kind { Damage, Heal, Taken }
+    private enum Kind { Damage, Heal, Taken, Mitigation }
 
     private sealed class Pending
     {
@@ -157,7 +171,19 @@ internal static class LogReader
         public bool GuaranteedCrit;
         public bool GuaranteedDh;
         public List<ActiveBuff>? ExternalBuffs;
+        public DamageKind DamageKind;
+        public List<ActiveMit>? ActiveMits;
         public DateTime At;
+    }
+
+    private sealed class TimedMit
+    {
+        public string StatusHex = string.Empty;
+        public string Source = string.Empty;
+        public string Name = string.Empty;
+        public double PhysPct;
+        public double MagPct;
+        public DateTime ExpiresAt;
     }
 
     private sealed class TimedBuff
@@ -273,12 +299,12 @@ internal static class LogReader
             list.Add(new ShieldApp { Source = source, Status = status, Left = size });
         }
 
-        void ShieldReading(string target, int pct, long maxHp, DateTime at, bool absorbedHit)
+        double ShieldReading(string target, int pct, long maxHp, DateTime at, bool absorbedHit)
         {
             var had = shieldPct.TryGetValue(target, out var was);
             shieldPct[target] = (pct, maxHp);
 
-            if (!had && !(shieldWaiting.TryGetValue(target, out var first) && first.Count > 0)) return;
+            if (!had && !(shieldWaiting.TryGetValue(target, out var first) && first.Count > 0)) return 0;
             if (!had) was = (0, maxHp);
 
             var delta = pct - was.Pct;
@@ -297,12 +323,13 @@ internal static class LogReader
                     shieldRise[target] = (at, size);
                 }
 
-                return;
+                return 0;
             }
 
-            if (delta >= 0 || !absorbedHit || !shields.TryGetValue(target, out var up)) return;
+            if (delta >= 0 || !absorbedHit || !shields.TryGetValue(target, out var up)) return 0;
 
-            var amount = -delta * maxHp / 100.0;
+            var totalAbsorbed = -delta * maxHp / 100.0;
+            var amount = totalAbsorbed;
 
             foreach (var app in up)
             {
@@ -320,6 +347,8 @@ internal static class LogReader
                 var standing = up.FindAll(a => a.Up);
                 foreach (var app in standing) Credit(app, amount / standing.Count);
             }
+
+            return totalAbsorbed;
         }
 
         void Credit(ShieldApp app, double amount)
@@ -360,6 +389,34 @@ internal static class LogReader
         var playerDeaths = new List<(DateTime At, string Player)>();
         var deadAtEnd = new HashSet<string>(StringComparer.Ordinal);
         DateTime? lastRez = null;
+
+        var allyMits = new Dictionary<string, List<TimedMit>>(StringComparer.Ordinal);
+        var enemyMits = new Dictionary<string, List<TimedMit>>(StringComparer.Ordinal);
+
+        List<ActiveMit>? SnapshotMits(string playerId, string enemyId, DateTime at)
+        {
+            List<ActiveMit>? list = null;
+
+            void Collect(Dictionary<string, List<TimedMit>> map, string entityId)
+            {
+                if (!map.TryGetValue(entityId, out var entries) || entries.Count == 0) return;
+                for (var i = entries.Count - 1; i >= 0; i--)
+                {
+                    var m = entries[i];
+                    if (m.ExpiresAt < at)
+                    {
+                        entries.RemoveAt(i);
+                        continue;
+                    }
+                    list ??= new List<ActiveMit>(4);
+                    list.Add(new ActiveMit(m.Source, m.Name, m.PhysPct, m.MagPct));
+                }
+            }
+
+            Collect(allyMits, playerId);
+            Collect(enemyMits, enemyId);
+            return list;
+        }
 
         List<ActiveBuff>? SnapshotExternalBuffs(string attackerId, string attackerName, string targetId, DateTime at)
         {
@@ -521,16 +578,21 @@ internal static class LogReader
                 var source = f[3];
                 var target = f[6];
 
+                var ownedByPlayer = false;
                 if (!players.Contains(source) && ownerOf.TryGetValue(f[2], out var owner) && names.TryGetValue(owner, out var ownerName)
                     && players.Contains(ownerName))
+                {
                     source = ownerName;
+                    ownedByPlayer = true;
+                }
                 var seq = f[44].TrimStart('0');
                 var at = ParseTime(f[1]);
 
                 if (players.Contains(source) && players.Contains("Limit Break") && IsLimitBreak(f[4])) source = "Limit Break";
 
-                var byPlayer = players.Contains(source);
-                var onPlayer = players.Contains(f[7]) && !players.Contains(source);
+                var fromEnemy = IsEnemy(f[2]) && !ownedByPlayer;
+                var byPlayer = !fromEnemy && players.Contains(source);
+                var onPlayer = fromEnemy && !IsEnemy(target) && players.Contains(f[7]);
                 if (!byPlayer && !onPlayer) continue;
 
                 if (byPlayer && f[5] == "Superbolide" && target == f[2])
@@ -558,6 +620,9 @@ internal static class LogReader
                                 gcdCasts[source] = gList = new List<(DateTime, float, float)>();
                             gList.Add((at, gcdInfo.CastSec, gcdInfo.RecastSec));
                         }
+
+                        if (MitBuffs.ActionToMitName(f[5]) is { } mitCastName)
+                            LineFor(Kind.Mitigation, source, mitCastName).Casts++;
                     }
                 }
 
@@ -624,6 +689,8 @@ internal static class LogReader
                         {
                             pend.Kind = Kind.Taken;
                             pend.Line = TakenLine(f[7], f[4], f[5]);
+                            pend.DamageKind = GetDamageKind(f[4]);
+                            pend.ActiveMits = SnapshotMits(target, f[2], at);
                             Hold(target, seq, pend);
                         }
                     }
@@ -669,9 +736,11 @@ internal static class LogReader
 
                 var after = ParseLong(f[5]);
                 var tookHit = false;
+                List<Pending>? confirmedHits = null;
 
                 if (pending.Remove((f[2], f[4].TrimStart('0')), out var held))
                 {
+                    confirmedHits = held;
                     tookHit = held.Exists(h => h.Kind == Kind.Taken);
 
                     var confirmed = ParseTime(f[1]);
@@ -689,7 +758,6 @@ internal static class LogReader
 
                         if (hit.Kind == Kind.Heal)
                         {
-
                             var before = hpNow.TryGetValue(f[2], out var known) ? known : hit.HpBefore;
                             line.Direct += Math.Clamp(after - before, 0, hit.Amount);
                         }
@@ -702,7 +770,6 @@ internal static class LogReader
 
                         if (hit.Kind == Kind.Damage)
                         {
-
                             first ??= hit.At;
                             last = confirmed;
                             partyEnemyHits.Add(hit.At);
@@ -716,8 +783,24 @@ internal static class LogReader
                 if (after > 0 && names.TryGetValue(f[2], out var aliveName)) deadAtEnd.Remove(aliveName);
                 if (f[5] == "0" && IsEnemy(f[2])) zeroed.Add(f[2]);
 
+                var absorbed = 0d;
                 if (!IsEnemy(f[2]) && f.Length > 9 && int.TryParse(f[9], out var shieldNow))
-                    ShieldReading(f[2], shieldNow, ParseLong(f[6]), ParseTime(f[1]), tookHit);
+                    absorbed = ShieldReading(f[2], shieldNow, ParseLong(f[6]), ParseTime(f[1]), tookHit);
+
+                if (confirmedHits is not null)
+                {
+                    foreach (var hit in confirmedHits)
+                    {
+                        if (hit.Kind != Kind.Taken || hit.ActiveMits is not { Count: > 0 }) continue;
+                        MitBuffs.CreditHit(hit.Amount + absorbed, hit.DamageKind, hit.ActiveMits, (src, mitName, prevented) =>
+                        {
+                            var ml = LineFor(Kind.Mitigation, src, mitName);
+                            ml.Direct += (long)Math.Round(prevented);
+                            ml.Raw = ml.Direct;
+                            ml.Hits++;
+                        });
+                    }
+                }
             }
             else if (type is "38")
             {
@@ -822,6 +905,32 @@ internal static class LogReader
                         else if (map.TryGetValue(target, out var blist))
                         {
                             blist.RemoveAll(b => b.StatusHex.Equals(statusHex, StringComparison.OrdinalIgnoreCase) && b.Source == source);
+                        }
+                    }
+
+                    if (mineStatus && MitBuffs.ByStatusId.TryGetValue(statusHex, out var mspec))
+                    {
+                        var mmap = mspec.OnEnemy ? enemyMits : allyMits;
+                        if (type is "26")
+                        {
+                            var dur = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var d1) && d1 > 0 ? d1 : 0;
+                            var exp = dur > 0 ? when.AddSeconds(dur + 0.5) : DateTime.MaxValue;
+                            if (!mmap.TryGetValue(target, out var mlist))
+                                mmap[target] = mlist = new List<TimedMit>(2);
+                            mlist.RemoveAll(m => m.StatusHex.Equals(statusHex, StringComparison.OrdinalIgnoreCase) && m.Source == source);
+                            mlist.Add(new TimedMit
+                            {
+                                StatusHex = statusHex,
+                                Source = source,
+                                Name = mspec.Name,
+                                PhysPct = mspec.PhysPct,
+                                MagPct = mspec.MagPct,
+                                ExpiresAt = exp,
+                            });
+                        }
+                        else if (mmap.TryGetValue(target, out var mlist))
+                        {
+                            mlist.RemoveAll(m => m.StatusHex.Equals(statusHex, StringComparison.OrdinalIgnoreCase) && m.Source == source);
                         }
                     }
 
@@ -1119,17 +1228,23 @@ internal static class LogReader
         {
             if (kind != Kind.Taken && uptime.TryGetValue((player, ability), out var seconds)) line.Uptime = seconds;
 
-            if (line.Hits == 0 && line.Ticks == 0 && line.Absorbed <= 0) continue;
+            if (line.Hits == 0 && line.Ticks == 0 && line.Absorbed <= 0 && !(kind == Kind.Mitigation && line.Casts > 0)) continue;
             if (kind == Kind.Heal && line.Amount <= 0 && line.Raw <= 0) continue;
 
             if (kind == Kind.Taken && line.Amount <= 0) continue;
 
-            var table = kind switch { Kind.Damage => result.Damage, Kind.Heal => result.Healing, _ => result.Taken };
+            var table = kind switch
+            {
+                Kind.Damage => result.Damage,
+                Kind.Heal => result.Healing,
+                Kind.Mitigation => result.Mitigation,
+                _ => result.Taken,
+            };
             if (!table.TryGetValue(player, out var list)) table[player] = list = new List<AbilityLine>();
             list.Add(line);
         }
 
-        foreach (var table in new[] { result.Damage, result.Healing, result.Taken })
+        foreach (var table in new[] { result.Damage, result.Healing, result.Taken, result.Mitigation })
             foreach (var list in table.Values)
                 list.Sort((a, b) => b.Amount.CompareTo(a.Amount));
 
