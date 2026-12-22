@@ -454,18 +454,40 @@ internal sealed class BreakdownWindow : Window, IDisposable
                      upSub, progress: gcdUptime is { } p ? (float)(p / 100.0) : null);
 
         var t3 = new Vector2(t2.X + tileW + gap, rowOrigin.Y);
+        (int Effective, int Wipe) deathSplit = default;
+        var hasDeathSplit = fight is not null && fight.Deaths.TryGetValue(dispName, out deathSplit);
+        var shownDeaths = this.config.ExcludeWipeDeaths && hasDeathSplit ? deathSplit.Effective : row.Deaths;
+        var wipeDeaths = hasDeathSplit ? deathSplit.Wipe : 0;
+
         var isHealerLike = row.Hps > row.Dps * 0.35 && row.Healed > 0;
-        var t3TopCol = row.Deaths > 0 ? Neon.Red : isHealerLike ? Neon.Green : Neon.EdgeStrong;
+        var t3TopCol = shownDeaths > 0 ? Neon.Red : isHealerLike ? Neon.Green : Neon.EdgeStrong;
         var t3Label = isHealerLike ? "Healing" : "Survival";
         var t3Val = isHealerLike
             ? $"{Format.Short(row.Hps)} HPS"
-            : row.Deaths == 0 ? "0 Deaths" : row.Deaths == 1 ? "1 Death" : $"{row.Deaths} Deaths";
-        var t3ValCol = isHealerLike ? Neon.Body : (row.Deaths == 0 ? Neon.Green : Neon.Red);
-        var t3Sub = row.Healed > 0
-            ? $"{Format.Short(row.Healed)} heal  ·  {row.OverHealPct:N0}% OH"
-            : $"{Format.Short(row.DamageTaken)} dmg taken";
+            : shownDeaths == 0 ? "0 Deaths" : shownDeaths == 1 ? "1 Death" : $"{shownDeaths} Deaths";
+        var t3ValCol = isHealerLike ? Neon.Body : (shownDeaths == 0 ? Neon.Green : Neon.Red);
+        var t3Sub = !isHealerLike && this.config.ExcludeWipeDeaths && wipeDeaths > 0
+            ? $"+{wipeDeaths} wipe excluded"
+            : row.Healed > 0
+                ? $"{Format.Short(row.Healed)} heal  ·  {row.OverHealPct:N0}% OH"
+                : $"{Format.Short(row.DamageTaken)} dmg taken";
         DrawHeroTile(dl, t3, tileW, tileH, t3TopCol,
                      t3Label, t3Val, t3ValCol, t3Sub);
+
+        if (fight is { DeathOrder.Count: > 0 } && ImGui.IsMouseHoveringRect(t3, t3 + new Vector2(tileW, tileH)))
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted(fight.IsWipe ? "Death Order (Wipe)" : "Death Order");
+            ImGui.Separator();
+            for (var i = 0; i < fight.DeathOrder.Count; i++)
+            {
+                var (off, whoDied, isWipeDeath) = fight.DeathOrder[i];
+                var stamp = $"{(int)off.TotalMinutes:00}:{off.Seconds:00}";
+                var line = $"#{i + 1}  {stamp}  {whoDied}{(isWipeDeath ? "  (wipe)" : "")}";
+                ImGui.TextColored(isWipeDeath ? Neon.Dim : Neon.Body, line);
+            }
+            ImGui.EndTooltip();
+        }
 
         ImGui.Dummy(new Vector2(innerW, tileH));
         ImGui.Dummy(new Vector2(0f, 8f * s));

@@ -486,6 +486,14 @@ internal sealed class OptionsWindow : Window
             this.dirty = true;
         }
 
+        var excludeWipe = this.config.ExcludeWipeDeaths;
+        if (Chrome.ToggleRow("##dm_wipedeaths", "Exclude wipe/wall deaths in Breakdown", ref excludeWipe,
+                             "On wipes, ignores deaths more than 3s after the initial fatal cluster in the final 30s."))
+        {
+            this.config.ExcludeWipeDeaths = excludeWipe;
+            this.dirty = true;
+        }
+
         Chrome.EndCard();
 
         Chrome.BeginCard();

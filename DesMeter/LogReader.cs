@@ -45,6 +45,12 @@ internal sealed class FightAbilities
 
     public Dictionary<string, double> GcdUptime = new(StringComparer.Ordinal);
 
+    public bool IsWipe;
+
+    public readonly Dictionary<string, (int Effective, int Wipe)> Deaths = new(StringComparer.Ordinal);
+
+    public readonly List<(TimeSpan Offset, string Player, bool IsWipe)> DeathOrder = new();
+
     public double Seconds;
 
     public string? Problem;
@@ -167,7 +173,7 @@ internal static class LogReader
 
     private sealed class TickRow
     {
-        public List<(string Source, string Status)> Active = null!;
+        public List<(string Source, string Status, List<ActiveBuff>? Buffs)> Active = null!;
         public long Amount;
         public long Effective;
     }
@@ -337,6 +343,7 @@ internal static class LogReader
 
         var expires = new Dictionary<(string Target, string Source, string Status), DateTime>();
         var tickState = new Dictionary<(string Target, string Source, string Status), (DateTime LastTick, int Used)>();
+        var dotBuffs = new Dictionary<(string Target, string Source, string Status), List<ActiveBuff>?>();
 
         var groundActive = new Dictionary<string, List<GroundEntry>>(StringComparer.OrdinalIgnoreCase);
         var kardionOn = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -349,6 +356,10 @@ internal static class LogReader
 
         var gcdCasts = new Dictionary<string, List<(DateTime At, float CastSec, float RecastSec)>>(StringComparer.Ordinal);
         var partyEnemyHits = new List<DateTime>();
+
+        var playerDeaths = new List<(DateTime At, string Player)>();
+        var deadAtEnd = new HashSet<string>(StringComparer.Ordinal);
+        DateTime? lastRez = null;
 
         List<ActiveBuff>? SnapshotExternalBuffs(string attackerId, string attackerName, string targetId, DateTime at)
         {
@@ -702,6 +713,7 @@ internal static class LogReader
                 }
 
                 if (f[5].Length > 0) hpNow[f[2]] = after;
+                if (after > 0 && names.TryGetValue(f[2], out var aliveName)) deadAtEnd.Remove(aliveName);
                 if (f[5] == "0" && IsEnemy(f[2])) zeroed.Add(f[2]);
 
                 if (!IsEnemy(f[2]) && f.Length > 9 && int.TryParse(f[9], out var shieldNow))
@@ -715,11 +727,21 @@ internal static class LogReader
             }
             else if (type is "25")
             {
-
-                var f = raw.Split('|', 5);
-                if (f.Length < 4 || !IsEnemy(f[2]) || zeroed.Contains(f[2])) continue;
+                var f = raw.Split('|', 6);
+                if (f.Length < 4) continue;
 
                 var died = ParseTime(f[1]);
+                if (!IsEnemy(f[2]))
+                {
+                    if (players.Contains(f[3]))
+                    {
+                        playerDeaths.Add((died, f[3]));
+                        deadAtEnd.Add(f[3]);
+                    }
+                    continue;
+                }
+
+                if (zeroed.Contains(f[2])) continue;
                 foreach (var key in new List<(string Target, string Seq)>(pending.Keys))
                 {
                     if (key.Target != f[2]) continue;
@@ -765,6 +787,12 @@ internal static class LogReader
 
                 var when = ParseTime(f[1]);
                 var mineStatus = players.Contains(source);
+
+                if (type is "26" && statusHex is "1A2" or "2B" or "2C" && players.Contains(f[8]))
+                {
+                    deadAtEnd.Remove(f[8]);
+                    lastRez = when;
+                }
 
                 if (statusHex.Length > 0)
                 {
@@ -896,6 +924,8 @@ internal static class LogReader
                         var lasts = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var dur) && dur > 0 ? dur : 0;
                         expires[(target, source, status)] = lasts > 0 ? when.AddSeconds(lasts) : DateTime.MaxValue;
                         tickState[(target, source, status)] = (DateTime.MinValue, 0);
+                        if (isDot && mineStatus)
+                            dotBuffs[(target, source, status)] = SnapshotExternalBuffs(f[5], source, target, when);
                     }
 
                     if (isDot) Track(activeDots, target, source, status, add: true);
@@ -1004,7 +1034,12 @@ internal static class LogReader
                         {
                             var ready = EligibleTicks(target, on, f[1], DotPotency.MaxTicks);
                             if (ready.Count > 0)
-                                dots.Add(new TickRow { Active = ready, Amount = amount, Effective = amount });
+                            {
+                                var withBuffs = new List<(string, string, List<ActiveBuff>?)>(ready.Count);
+                                foreach (var (src, st) in ready)
+                                    withBuffs.Add((src, st, dotBuffs.GetValueOrDefault((target, src, st))));
+                                dots.Add(new TickRow { Active = withBuffs, Amount = amount, Effective = amount });
+                            }
                         }
                     }
                     else if (players.Contains(f[3]))
@@ -1021,7 +1056,11 @@ internal static class LogReader
                     {
                         var ready = EligibleTicks(target, on, f[1], HotPotency.MaxTicks);
                         if (ready.Count > 0)
-                            hots.Add(new TickRow { Active = ready, Amount = amount, Effective = effective });
+                        {
+                            var noBuffs = new List<(string, string, List<ActiveBuff>?)>(ready.Count);
+                            foreach (var (src, st) in ready) noBuffs.Add((src, st, null));
+                            hots.Add(new TickRow { Active = noBuffs, Amount = amount, Effective = effective });
+                        }
                     }
                 }
             }
@@ -1070,7 +1109,8 @@ internal static class LogReader
         dots.RemoveAll(t => t.Active.Count == 0);
         hots.RemoveAll(t => t.Active.Count == 0);
 
-        SplitTicks(dots, DotPotency.ByStatus, players, (p, st) => LineFor(Kind.Damage, p, Label(p, st)));
+        SplitTicks(dots, DotPotency.ByStatus, players, (p, st) => LineFor(Kind.Damage, p, Label(p, st)),
+                   (p, dmg, buffs) => rdps.RecordDotTick(p, dmg, buffs));
         SplitTicks(hots, HotPotency.ByStatus, players, (p, st) => LineFor(Kind.Heal, p, Label(p, st)));
 
         result.Seconds = first is { } start ? Math.Max(1, (last - start).TotalSeconds) : 0;
@@ -1095,7 +1135,10 @@ internal static class LogReader
 
         result.Rdps = rdps.Compute(result.Damage);
         if (first is { } fStart && result.Seconds > 0)
+        {
             result.GcdUptime = ComputeGcdUptime(gcdCasts, partyEnemyHits, fStart, last);
+            ClassifyDeaths(result, playerDeaths, deadAtEnd, players.Count, lastRez, fStart, last);
+        }
 
         if (recorded.Count > 0 || fight.RecordingFile.Length > 0)
             result.Recording = $"recording: {recorded.Count} readings, {recordingRises} rises the log hadn't shown yet, {ownerOf.Count} owners known";
@@ -1160,13 +1203,14 @@ internal static class LogReader
     }
 
     private static void SplitTicks(List<TickRow> ticks, Dictionary<string, int> potency, HashSet<string> players,
-                                   Func<string, string, AbilityLine> lineFor)
+                                   Func<string, string, AbilityLine> lineFor,
+                                   Action<string, double, List<ActiveBuff>?>? onTick = null)
     {
         if (ticks.Count == 0) return;
 
         var sources = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var tick in ticks)
-            foreach (var (source, _) in tick.Active)
+            foreach (var (source, _, _) in tick.Active)
                 sources.TryAdd(source, sources.Count);
 
         var n = sources.Count;
@@ -1177,7 +1221,7 @@ internal static class LogReader
         foreach (var tick in ticks)
         {
             Array.Clear(row);
-            foreach (var (source, status) in tick.Active) row[sources[source]] += potency[status];
+            foreach (var (source, status, _) in tick.Active) row[sources[source]] += potency[status];
 
             for (var i = 0; i < n; i++)
             {
@@ -1206,9 +1250,9 @@ internal static class LogReader
         foreach (var tick in ticks)
         {
             var total = 0d;
-            foreach (var (source, status) in tick.Active) total += potency[status] * k[sources[source]];
+            foreach (var (source, status, _) in tick.Active) total += potency[status] * k[sources[source]];
 
-            foreach (var (source, status) in tick.Active)
+            foreach (var (source, status, buffs) in tick.Active)
             {
                 if (!players.Contains(source)) continue;
 
@@ -1216,9 +1260,11 @@ internal static class LogReader
                 var part = total > 0 ? value / total : 1.0 / tick.Active.Count;
 
                 var line = lineFor(source, status);
+                var tickEff = tick.Effective * part;
                 line.TickRaw += tick.Amount * part;
-                line.TickAmount += tick.Effective * part;
+                line.TickAmount += tickEff;
                 line.Ticks++;
+                onTick?.Invoke(source, tickEff, buffs);
             }
         }
     }
@@ -1356,6 +1402,49 @@ internal static class LogReader
         }
 
         return result;
+    }
+
+    private static void ClassifyDeaths(
+        FightAbilities result,
+        List<(DateTime At, string Player)> deaths,
+        HashSet<string> deadAtEnd,
+        int partyCount,
+        DateTime? lastRez,
+        DateTime fightStart,
+        DateTime fightEnd)
+    {
+        if (deaths.Count == 0) return;
+
+        deaths.Sort((a, b) => a.At.CompareTo(b.At));
+
+        var isWipe = partyCount >= 4 && deadAtEnd.Count * 2 >= partyCount;
+        result.IsWipe = isWipe;
+
+        DateTime? wipeCutoff = null;
+        if (isWipe)
+        {
+            var windowStart = fightEnd.AddSeconds(-30.0);
+            if (lastRez is { } rez && rez > windowStart) windowStart = rez;
+
+            foreach (var (at, _) in deaths)
+            {
+                if (at >= windowStart)
+                {
+                    wipeCutoff = at.AddSeconds(3.0);
+                    break;
+                }
+            }
+        }
+
+        foreach (var (at, player) in deaths)
+        {
+            var wipeDeath = wipeCutoff is { } cut && at > cut;
+            var cur = result.Deaths.GetValueOrDefault(player);
+            result.Deaths[player] = wipeDeath ? (cur.Effective, cur.Wipe + 1) : (cur.Effective + 1, cur.Wipe);
+
+            var offset = at > fightStart ? at - fightStart : TimeSpan.Zero;
+            result.DeathOrder.Add((offset, player, wipeDeath));
+        }
     }
 
     private static long ParseHex(ReadOnlySpan<char> s)

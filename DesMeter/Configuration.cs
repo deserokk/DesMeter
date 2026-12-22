@@ -70,6 +70,8 @@ internal sealed class Configuration : IPluginConfiguration
 
     public bool DeathSkull;
 
+    public bool ExcludeWipeDeaths;
+
     public bool CombinePets = true;
 
     internal void Save() => Plugin.PluginInterface.SavePluginConfig(this);

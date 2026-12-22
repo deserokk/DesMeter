@@ -128,7 +128,13 @@ internal sealed class RdpsCalculator
         bool GuaranteedDh,
         List<ActiveBuff>? ExternalBuffs);
 
+    private readonly record struct DotTickRecord(
+        string Attacker,
+        double Amount,
+        List<ActiveBuff>? ExternalBuffs);
+
     private readonly List<HitRecord> hits = new();
+    private readonly List<DotTickRecord> dotTicks = new();
 
     private readonly Dictionary<string, (int Swings, int Crits, int Dhs)> unbuffedStats = new(StringComparer.Ordinal);
 
@@ -159,6 +165,12 @@ internal sealed class RdpsCalculator
                 this.unbuffedStats[attacker] = (st.Swings + 1, st.Crits + (crit ? 1 : 0), st.Dhs + (directHit ? 1 : 0));
             }
         }
+    }
+
+    internal void RecordDotTick(string attacker, double amount, List<ActiveBuff>? externalBuffs)
+    {
+        if (amount <= 0 || externalBuffs is not { Count: > 0 }) return;
+        this.dotTicks.Add(new DotTickRecord(attacker, amount, externalBuffs));
     }
 
     internal Dictionary<string, RdpsSummary> Compute(Dictionary<string, List<AbilityLine>> damageTables)
@@ -251,6 +263,86 @@ internal sealed class RdpsCalculator
                         if (b.DirectHitPct <= 0) continue;
                         var share = totalDhCredit * (b.DirectHitPct / sumDd);
                         Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, share);
+                    }
+                }
+            }
+        }
+
+        foreach (var tick in this.dotTicks)
+        {
+            if (tick.ExternalBuffs is not { Count: > 0 } buffs) continue;
+
+            var attackerSummary = Get(tick.Attacker);
+
+            var totalMult = 1.0;
+            var sumLog = 0.0;
+            foreach (var b in buffs)
+            {
+                if (b.FlatPct <= 0) continue;
+                var factor = 1.0 + b.FlatPct;
+                totalMult *= factor;
+                sumLog += Math.Log(factor);
+            }
+
+            var afterPct = tick.Amount / totalMult;
+            var flatBonus = tick.Amount - afterPct;
+
+            if (flatBonus > 0 && sumLog > 0)
+            {
+                foreach (var b in buffs)
+                {
+                    if (b.FlatPct <= 0) continue;
+                    var share = flatBonus * (Math.Log(1.0 + b.FlatPct) / sumLog);
+                    Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, share);
+                }
+            }
+
+            var sumDc = 0.0;
+            var sumDd = 0.0;
+            foreach (var b in buffs)
+            {
+                sumDc += b.CritPct;
+                sumDd += b.DirectHitPct;
+            }
+
+            if (sumDc > 0 || sumDd > 0)
+            {
+                var cu = baseCrit.GetValueOrDefault(tick.Attacker, 0.20);
+                var du = baseDh.GetValueOrDefault(tick.Attacker, 0.15);
+                var critMult = Math.Max(1.40, cu + 1.35);
+
+                var cb = Math.Min(1.0, cu + sumDc);
+                var db = Math.Min(1.0, du + sumDd);
+
+                var critFactor = (1.0 + (critMult - 1.0) * cb) / (1.0 + (critMult - 1.0) * cu);
+                var dhFactor = (1.0 + 0.25 * db) / (1.0 + 0.25 * du);
+                var combined = critFactor * dhFactor;
+                var rateBonus = afterPct * (1.0 - (1.0 / combined));
+
+                var logCrit = Math.Log(critFactor);
+                var logDh = Math.Log(dhFactor);
+                var sumRateLog = logCrit + logDh;
+
+                if (rateBonus > 0 && sumRateLog > 0)
+                {
+                    if (sumDc > 0 && logCrit > 0)
+                    {
+                        var critCredit = rateBonus * (logCrit / sumRateLog);
+                        foreach (var b in buffs)
+                        {
+                            if (b.CritPct <= 0) continue;
+                            Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, critCredit * (b.CritPct / sumDc));
+                        }
+                    }
+
+                    if (sumDd > 0 && logDh > 0)
+                    {
+                        var dhCredit = rateBonus * (logDh / sumRateLog);
+                        foreach (var b in buffs)
+                        {
+                            if (b.DirectHitPct <= 0) continue;
+                            Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, dhCredit * (b.DirectHitPct / sumDd));
+                        }
                     }
                 }
             }
