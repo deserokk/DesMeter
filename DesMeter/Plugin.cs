@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IDataManager Data { get; private set; } = null!;
     [PluginService] internal static ITextureProvider Textures { get; private set; } = null!;
+    [PluginService] internal static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
 
     private const string CommandName = "/desmeter";
 
@@ -53,6 +54,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly OptionsWindow options;
     private readonly BreakdownWindow breakdown;
     private readonly FightRecorder recorder = new();
+    private readonly PvpScoreboardWatcher pvpScoreboard;
 
     private readonly List<MeterWindow> meters = new();
 
@@ -106,6 +108,11 @@ public sealed class Plugin : IDalamudPlugin
 
         this.options = new OptionsWindow(this.config, this.link, this.meters);
         this.breakdown = new BreakdownWindow(this.config, () => this.link.LocalName);
+        this.pvpScoreboard = new PvpScoreboardWatcher(() => this.link.LocalName, board =>
+        {
+            var snap = this.link.History.ApplyPvpScoreboard(board);
+            this.link.HoldPvpSnapshot(snap);
+        });
 
         this.windows.AddWindow(this.options);
         this.windows.AddWindow(this.breakdown);
@@ -136,6 +143,7 @@ public sealed class Plugin : IDalamudPlugin
     private void EnterZone(uint use)
     {
         PvpMatch = use is 18 or 28 or 37 or 39;
+        if (PvpMatch) this.link.ReleasePvpHold();
         this.link.History.Pvp = PvpMatch;
         this.link.History.PvpTitle = PvpTitle(use);
         Teams.Enter(use);
@@ -162,6 +170,20 @@ public sealed class Plugin : IDalamudPlugin
         Teams.Scan();
         this.WatchToggleKey();
         var inCombat = Condition[ConditionFlag.InCombat];
+        if (!this.wasInCombat && inCombat)
+        {
+            var reopened = false;
+            foreach (var m in this.meters)
+            {
+                if (m.Settings.ShowOnCombatStart && !m.IsOpen)
+                {
+                    m.IsOpen = true;
+                    m.Settings.Visible = true;
+                    reopened = true;
+                }
+            }
+            if (reopened) this.config.Save();
+        }
         if (this.wasInCombat && !inCombat)
             this.pendingRdpsAt = DateTime.UtcNow.AddMilliseconds(1500);
         else if (inCombat)
@@ -421,6 +443,7 @@ public sealed class Plugin : IDalamudPlugin
         this.config.Save();
 
         this.link.History.Flush();
+        this.pvpScoreboard.Dispose();
         this.link.Dispose();
         Typeface.Dispose();
         this.uiFonts.Dispose();

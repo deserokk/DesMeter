@@ -422,6 +422,22 @@ internal sealed class OptionsWindow : Window
             this.dirty = true;
         }
 
+        var hideEmpty = window.HideWhenEmpty;
+        if (Chrome.ToggleRow("##dm_hideempty", "Hide when empty", ref hideEmpty,
+                             "Hides this meter when there are no combat rows to display."))
+        {
+            window.HideWhenEmpty = hideEmpty;
+            this.dirty = true;
+        }
+
+        var showCombat = window.ShowOnCombatStart;
+        if (Chrome.ToggleRow("##dm_showcombat", "Show when combat starts", ref showCombat,
+                             "Automatically reopens this meter if closed when entering combat."))
+        {
+            window.ShowOnCombatStart = showCombat;
+            this.dirty = true;
+        }
+
         var pvp = window.PvpWholeMatch;
         if (Chrome.ToggleRow("##dm_pvp", "PvP whole-match tally", ref pvp, "Accumulates the entire match instead of resetting per skirmish."))
         {

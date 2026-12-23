@@ -64,6 +64,8 @@ internal sealed class Snapshot
 
     public List<MeterRow> Rows = new();
 
+    public PvpScoreboard? Scoreboard;
+
     [Newtonsoft.Json.JsonIgnore]
     internal volatile List<MeterRow>? RdpsRows;
 
@@ -108,6 +110,8 @@ internal sealed class IinactLink : IDisposable
     private long anchorOffset;
 
     private bool muted;
+
+    private bool holdPvpCurrent;
 
     private bool dumpedProbe;
     private DateTime nextAttempt = DateTime.MinValue;
@@ -188,7 +192,20 @@ internal sealed class IinactLink : IDisposable
             {
                 this.FirstTarget = string.Empty;
                 this.encounterStart = null;
+                this.holdPvpCurrent = false;
                 snapshot.Title = Name((data["Encounter"] as JObject)?["title"]?.ToString(), string.Empty);
+            }
+            else if (this.holdPvpCurrent)
+            {
+
+                return true;
+            }
+
+            if (!this.History.Pvp && this.History.StalePvpSkirmish(snapshot) is { } lastPvp)
+            {
+                this.Current = lastPvp;
+                this.holdPvpCurrent = true;
+                return true;
             }
 
             if (!this.checkedResume)
@@ -304,10 +321,22 @@ internal sealed class IinactLink : IDisposable
         return false;
     }
 
+    internal void HoldPvpSnapshot(Snapshot pvpSnap)
+    {
+        this.Current = pvpSnap;
+        this.holdPvpCurrent = true;
+    }
+
+    internal void ReleasePvpHold()
+    {
+        this.holdPvpCurrent = false;
+    }
+
     internal void MuteCurrent()
     {
 
         this.muted = this.Current is { TotalDamage: > 0 };
+        this.holdPvpCurrent = false;
         this.Current = null;
     }
 

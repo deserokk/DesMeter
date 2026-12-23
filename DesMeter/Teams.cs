@@ -84,6 +84,26 @@ internal static class Teams
         return JobColours.For(row.Job, row.Name);
     }
 
+    internal static Vector4 TeamColour(int mode, int team)
+    {
+        if (team >= 0 && PaletteFor(mode) is { } colours && team < colours.Length)
+            return colours[team];
+
+        return new Vector4(0.55f, 0.55f, 0.60f, 1f);
+    }
+
+    internal static string TeamName(int mode, int team) => (mode, team) switch
+    {
+        ((int)FrontlineUse, 0) => "Maelstrom",
+        ((int)FrontlineUse, 1) => "Twin Adder",
+        ((int)FrontlineUse, 2) => "Immortal Flames",
+        ((int)CrystallineUse, 0) => "Astra",
+        ((int)CrystallineUse, 1) => "Umbra",
+        _ => $"Team {team + 1}",
+    };
+
+    internal static int TeamCount(int mode) => PaletteFor(mode)?.Length ?? 0;
+
     internal static int Of(string name) => ByName.TryGetValue(Owner(name), out var team) ? team : -1;
 
     private static string Owner(string name)

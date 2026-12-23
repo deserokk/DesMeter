@@ -140,6 +140,17 @@ internal sealed class History
         }
     }
 
+    internal Snapshot? StalePvpSkirmish(Snapshot next)
+    {
+        lock (this.gate)
+        {
+            if (this.Pvp || this.segments.Count == 0) return null;
+            var last = this.segments[^1];
+            if (!last.Pvp || string.IsNullOrEmpty(last.Zone)) return null;
+            return string.Equals(last.Zone, next.Zone, StringComparison.Ordinal) ? last : null;
+        }
+    }
+
     internal Snapshot? Continued(Snapshot next)
     {
         lock (this.gate)
@@ -232,6 +243,12 @@ internal sealed class History
     private void ObservePvp(Snapshot next)
     {
 
+        if (this.pvpFinalScoreboard is not null)
+        {
+            this.live = this.pvpFinalScoreboard;
+            return;
+        }
+
         if (next.DurationSeconds < this.pvpLastSeconds / 2)
             foreach (var t in this.pvpTally.Values) t.Reset();
 
@@ -267,6 +284,62 @@ internal sealed class History
     private DateTime? pvpStarted;
     private string pvpLogFile = string.Empty;
     private long pvpLogOffset;
+    private Snapshot? pvpFinalScoreboard;
+
+    internal Snapshot ApplyPvpScoreboard(PvpScoreboard board)
+    {
+        lock (this.gate)
+        {
+            var seconds = Math.Max(1, board.DurationSeconds);
+            var totalDmg = board.Rows.Sum(r => (double)r.DamageDealt);
+            var totalHeal = board.Rows.Sum(r => (double)r.HpRestored);
+
+            var rows = board.Rows.Select(r => new MeterRow(
+                r.Name,
+                r.Job,
+                r.DamageDealt / (double)seconds,
+                r.DamageDealt,
+                totalDmg > 0 ? r.DamageDealt / totalDmg * 100d : 0d,
+                r.HpRestored / (double)seconds,
+                r.HpRestored,
+                totalHeal > 0 ? r.HpRestored / totalHeal * 100d : 0d,
+                r.Deaths,
+                r.IsSelf)
+            {
+                DamageTaken = r.DamageTaken,
+                Team = r.Team,
+            }).ToList();
+
+            var zone = !string.IsNullOrEmpty(this.live?.Zone) ? this.live.Zone : board.Zone;
+            var started = this.pvpStarted ?? board.CapturedAt.AddSeconds(-seconds);
+
+            var built = new Snapshot
+            {
+                Title = board.Mode,
+                Pvp = true,
+                TeamMode = board.TeamMode,
+                Zone = zone,
+                Duration = board.Duration,
+                DurationSeconds = seconds,
+                CapturedAt = board.CapturedAt,
+                StartedAt = started,
+                LogFile = this.pvpLogFile,
+                LogOffset = this.pvpLogOffset,
+                TotalDamage = totalDmg,
+                RaidDps = totalDmg / seconds,
+                RaidHps = totalHeal / seconds,
+                MaxDamage = rows.Count > 0 ? rows.Max(r => r.Damage) : 0,
+                MaxHealed = rows.Count > 0 ? rows.Max(r => r.Healed) : 0,
+                Rows = rows,
+                Scoreboard = board,
+            };
+
+            this.pvpFinalScoreboard = built;
+            this.live = built;
+            this.overallCache = null;
+            return built;
+        }
+    }
 
     private bool pvpPrimed = true;
 
@@ -448,6 +521,7 @@ internal sealed class History
             this.pvpStarted = null;
             this.pvpLogFile = string.Empty;
             this.pvpLogOffset = 0;
+            this.pvpFinalScoreboard = null;
             this.pvpPrimed = false;
         }
     }
@@ -552,6 +626,7 @@ internal sealed class History
             this.pvpStarted = null;
             this.pvpLogFile = string.Empty;
             this.pvpLogOffset = 0;
+            this.pvpFinalScoreboard = null;
 
             if (this.file is null) return;
 

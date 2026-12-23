@@ -35,6 +35,11 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
     private readonly HashSet<string> expanded = new(StringComparer.Ordinal);
 
+    private enum PvpSort { Damage, Taken, Healed, Kills, Deaths, Assists, Objective, Name }
+    private int pvpTeamFilter = -1;
+    private PvpSort pvpSort = PvpSort.Damage;
+    private bool pvpSortAsc;
+
     private static float RailWidth => 232f * Chrome.Scale;
     private static float FooterHeight => 32f * Chrome.TextScale;
     private static float PlayerRowHeight => 36f * Chrome.TextScale;
@@ -74,6 +79,9 @@ internal sealed class BreakdownWindow : Window, IDisposable
             this.cancel = new CancellationTokenSource();
             this.abilitiesFor = from;
             this.expanded.Clear();
+            this.pvpTeamFilter = -1;
+            this.pvpSort = PvpSort.Damage;
+            this.pvpSortAsc = false;
 
             this.noLog = string.IsNullOrEmpty(from.LogFile) ? LogAnchor.Diagnose() : string.Empty;
 
@@ -81,6 +89,10 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 ? null
                 : LogReader.ReadAsync(from, this.localName(), this.cancel.Token);
         }
+
+        if (from.Rows.Find(r => r.Name == this.who) is null
+            && from.Rows.Find(r => r.IsSelf) is { } selfRow)
+            this.who = selfRow.Name;
     }
 
     public override void PreDraw()
@@ -144,24 +156,29 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
 
         var draw = ImGui.GetWindowDrawList();
-        var railW = RailWidth;
+        var showRail = !(this.snapshot is { Scoreboard: not null } && IsPvp(this.snapshot));
         var stroke = MathF.Max(1f, Chrome.Scale);
+        var railW = showRail ? RailWidth : 0f;
 
-        draw.AddRectFilled(
-            pos + new Vector2(stroke, stroke),
-            new Vector2(pos.X + railW, pos.Y + size.Y - stroke),
-            Neon.U(Neon.Panel),
-            MathF.Max(0f, Chrome.WindowRounding - stroke),
-            ImDrawFlags.RoundCornersLeft);
-        draw.AddRectFilled(
-            new Vector2(pos.X + railW, pos.Y + stroke),
-            new Vector2(pos.X + railW + stroke, pos.Y + size.Y - stroke),
-            Neon.U(Neon.Edge));
+        if (showRail)
+        {
 
-        this.DrawRail(pos, railW, size.Y);
+            draw.AddRectFilled(
+                pos + new Vector2(stroke, stroke),
+                new Vector2(pos.X + railW, pos.Y + size.Y - stroke),
+                Neon.U(Neon.Panel),
+                MathF.Max(0f, Chrome.WindowRounding - stroke),
+                ImDrawFlags.RoundCornersLeft);
+            draw.AddRectFilled(
+                new Vector2(pos.X + railW, pos.Y + stroke),
+                new Vector2(pos.X + railW + stroke, pos.Y + size.Y - stroke),
+                Neon.U(Neon.Edge));
+
+            this.DrawRail(pos, railW, size.Y);
+        }
 
         var padR = Chrome.Pad;
-        var rightLocalX = railW + stroke;
+        var rightLocalX = showRail ? railW + stroke : 0f;
         var rightW = MathF.Max(160f, size.X - rightLocalX);
         var headerH = Chrome.HeaderHeight;
         var rightPos = new Vector2(pos.X + rightLocalX, pos.Y);
@@ -207,7 +224,11 @@ internal sealed class BreakdownWindow : Window, IDisposable
     }
 
     private string HeaderTitle
-        => this.snapshot is null ? "Breakdown" : this.who.Length > 0 ? this.Display(this.who) : "Pick a player";
+        => this.snapshot is null
+            ? "Breakdown"
+            : this.snapshot.Scoreboard is { } sb && IsPvp(this.snapshot)
+                ? $"{sb.Mode} Scoreboard"
+                : this.who.Length > 0 ? this.Display(this.who) : "Pick a player";
 
     private void DrawRail(Vector2 pos, float railW, float totalH)
     {
@@ -393,9 +414,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
     {
         if (IsPvp(snap))
         {
-            Chrome.BeginCard();
-            ImGui.TextColored(Neon.Dim, "PvP breakdown not built yet.");
-            Chrome.EndCard();
+            this.DrawPvpDetail(snap);
             return;
         }
 
@@ -1281,6 +1300,401 @@ internal sealed class BreakdownWindow : Window, IDisposable
             this.colours[row.Name] = colour = Teams.Colour(row, this.snapshot?.TeamMode ?? 0, teams);
 
         return colour;
+    }
+
+    private void DrawPvpDetail(Snapshot snap)
+    {
+        if (snap.Scoreboard is not { Rows.Count: > 0 } board)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel(string.IsNullOrEmpty(snap.Title) ? "PvP Match" : snap.Title);
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Dim, "End-of-match scoreboard was not captured for this match (match still in progress or exited before results).");
+            if (snap.Rows.Count > 0)
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(Neon.Dim, $"Live in-range tally: {snap.Rows.Count} players, {Format.Short(snap.TotalDamage)} total damage ({snap.Duration}).");
+            }
+            Chrome.EndCard();
+            return;
+        }
+
+        var s = Chrome.Scale;
+        var ts = Chrome.TextScale;
+        var dl = ImGui.GetWindowDrawList();
+        var seconds = Math.Max(1.0, board.DurationSeconds);
+        var isFrontline = board.TeamMode == 18;
+        var teamCount = Teams.TeamCount(board.TeamMode);
+        if (teamCount <= 0) teamCount = 2;
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel(board.Mode);
+        if (!string.IsNullOrEmpty(board.Banner))
+        {
+            ImGui.SameLine(0f, 12f * s);
+            ImGui.TextColored(Neon.Body, board.Banner);
+        }
+        ImGui.SameLine(0f, 12f * s);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, $"{board.Duration}  ·  {board.Rows.Count} players");
+
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+
+        var innerW = Chrome.CardInnerWidth;
+        var gap = 10f * s;
+        var teamTileW = (innerW - gap * (teamCount - 1)) / teamCount;
+        var teamTileH = 74f * s;
+        var teamOrigin = ImGui.GetCursorScreenPos();
+
+        var teamDmgTotals = new long[teamCount];
+        for (var t = 0; t < teamCount; t++)
+        {
+            int tk = 0, td = 0, ta = 0;
+            long tDmg = 0, tHeal = 0;
+            var hasSelf = false;
+            foreach (var r in board.Rows)
+            {
+                if (r.Team != t) continue;
+                tk += r.Kills;
+                td += r.Deaths;
+                ta += r.Assists;
+                tDmg += r.DamageDealt;
+                tHeal += r.HpRestored;
+                if (r.IsSelf) hasSelf = true;
+            }
+            teamDmgTotals[t] = tDmg;
+
+            var tilePos = new Vector2(teamOrigin.X + t * (teamTileW + gap), teamOrigin.Y);
+            var teamCol = Teams.TeamColour(board.TeamMode, t);
+            var activeFilter = this.pvpTeamFilter == t;
+
+            DrawHeroTile(dl, tilePos, teamTileW, teamTileH, teamCol,
+                         Teams.TeamName(board.TeamMode, t),
+                         $"{tk}K / {td}D / {ta}A",
+                         activeFilter ? teamCol : Neon.Body,
+                         $"{Format.Short(tDmg)} dmg  ·  {Format.Short(tHeal)} heal",
+                         badge: hasSelf ? "YOUR TEAM" : null,
+                         badgeCol: Neon.Accent);
+
+            if (activeFilter)
+            {
+                dl.AddRect(tilePos, tilePos + new Vector2(teamTileW, teamTileH),
+                           Neon.U(teamCol with { W = 0.85f }), 8f * s, ImDrawFlags.None, MathF.Max(1.5f, 1.5f * s));
+            }
+
+            ImGui.SetCursorScreenPos(tilePos);
+            if (ImGui.InvisibleButton($"##pvp_team_card_{t}", new Vector2(teamTileW, teamTileH)))
+                this.pvpTeamFilter = this.pvpTeamFilter == t ? -1 : t;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(activeFilter ? "Click to show all teams" : $"Click to filter scoreboard to {Teams.TeamName(board.TeamMode, t)}");
+        }
+        ImGui.SetCursorScreenPos(new Vector2(teamOrigin.X, teamOrigin.Y + teamTileH));
+        ImGui.Dummy(Vector2.Zero);
+        Chrome.EndCard();
+
+        var selected = board.Rows.Find(r => r.Name == this.who)
+                    ?? board.Rows.Find(r => r.IsSelf)
+                    ?? board.Rows[0];
+
+        Chrome.BeginCard();
+        var spotHeader = selected.Name;
+        if (!string.IsNullOrEmpty(selected.World)) spotHeader += $"  ·  {selected.World}";
+        if (!string.IsNullOrEmpty(selected.Alliance)) spotHeader += $"  ·  Alliance {selected.Alliance}";
+        Chrome.SectionLabel("Player Spotlight");
+        ImGui.SameLine(0f, 12f * s);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Teams.TeamColour(board.TeamMode, selected.Team), spotHeader);
+
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+
+        var spotW = (Chrome.CardInnerWidth - gap * 3f) / 4f;
+        var spotH = 74f * s;
+        var spotOrigin = ImGui.GetCursorScreenPos();
+        var spotCol = this.config.TeamColours
+            ? Teams.TeamColour(board.TeamMode, selected.Team)
+            : JobColours.For(selected.Job, selected.Name);
+
+        var kda = (selected.Kills + selected.Assists) / Math.Max(1.0, selected.Deaths);
+        DrawHeroTile(dl, spotOrigin, spotW, spotH, spotCol,
+                     "K / D / A", $"{selected.Kills} / {selected.Deaths} / {selected.Assists}", Neon.Body,
+                     $"KDA {kda:0.00}  ·  {selected.Job}");
+
+        var teamDmg = selected.Team >= 0 && selected.Team < teamDmgTotals.Length ? teamDmgTotals[selected.Team] : 0L;
+        var teamShare = teamDmg > 0 ? selected.DamageDealt * 100.0 / teamDmg : 0.0;
+        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap), spotOrigin.Y), spotW, spotH, Neon.Accent,
+                     "Damage Dealt", Format.Short(selected.DamageDealt), Neon.Accent,
+                     $"{Format.Short(selected.DamageDealt / seconds)}/s  ·  {teamShare:0.0}% team");
+
+        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap) * 2f, spotOrigin.Y), spotW, spotH, Neon.Green,
+                     "HP Restored", Format.Short(selected.HpRestored), Neon.Green,
+                     $"{Format.Short(selected.HpRestored / seconds)}/s");
+
+        var isWorqor = isFrontline && board.Zone.Contains("Worqor", StringComparison.OrdinalIgnoreCase);
+        var isShatter = isFrontline && board.Zone.Contains("Shatter", StringComparison.OrdinalIgnoreCase);
+        var objHeader = !isFrontline ? "Crystal"
+                      : isWorqor ? "Claim"
+                      : isShatter ? "Obj"
+                      : "Claims";
+        var showObjCol = !isFrontline || board.Rows.Exists(r => r.ObjectiveValue > 0);
+
+        string FormatObj(PvpScoreboardRow r)
+        {
+            if (!isFrontline) return string.IsNullOrEmpty(r.ObjectiveText) ? "-" : r.ObjectiveText;
+            if (r.ObjectiveValue <= 0) return "-";
+            if (isWorqor) return $"{r.ObjectiveValue / 60}:{r.ObjectiveValue % 60:00}";
+            return r.ObjectiveValue.ToString("N0");
+        }
+
+        var objSub = showObjCol
+            ? $"{objHeader} {FormatObj(selected)}"
+            : $"{Format.Short(selected.DamageTaken / seconds)}/s taken";
+        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap) * 3f, spotOrigin.Y), spotW, spotH, Neon.Amber,
+                     "Damage Taken", Format.Short(selected.DamageTaken), Neon.Body,
+                     objSub);
+
+        ImGui.Dummy(new Vector2(0f, spotH));
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Match Scoreboard");
+
+        ImGui.SameLine(0f, 16f * s);
+        this.DrawPvpFilterPill("All", -1, Neon.Accent);
+        for (var t = 0; t < teamCount; t++)
+        {
+            ImGui.SameLine(0f, 6f * s);
+            this.DrawPvpFilterPill(Teams.TeamName(board.TeamMode, t), t, Teams.TeamColour(board.TeamMode, t));
+        }
+
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+
+        var filtered = new List<PvpScoreboardRow>(board.Rows.Count);
+        long maxDmg = 1;
+        foreach (var r in board.Rows)
+        {
+            if (this.pvpTeamFilter >= 0 && r.Team != this.pvpTeamFilter) continue;
+            filtered.Add(r);
+            if (r.DamageDealt > maxDmg) maxDmg = r.DamageDealt;
+        }
+
+        filtered.Sort((a, b) =>
+        {
+            var cmp = this.pvpSort switch
+            {
+                PvpSort.Name => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase),
+                PvpSort.Kills => a.Kills.CompareTo(b.Kills),
+                PvpSort.Deaths => a.Deaths.CompareTo(b.Deaths),
+                PvpSort.Assists => a.Assists.CompareTo(b.Assists),
+                PvpSort.Taken => a.DamageTaken.CompareTo(b.DamageTaken),
+                PvpSort.Healed => a.HpRestored.CompareTo(b.HpRestored),
+                PvpSort.Objective => isFrontline
+                    ? a.ObjectiveValue.CompareTo(b.ObjectiveValue)
+                    : ParseCrystalSeconds(a.ObjectiveText).CompareTo(ParseCrystalSeconds(b.ObjectiveText)),
+                _ => a.DamageDealt.CompareTo(b.DamageDealt),
+            };
+            if (cmp == 0) cmp = a.DamageDealt.CompareTo(b.DamageDealt);
+            return this.pvpSortAsc ? cmp : -cmp;
+        });
+
+        var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH
+                       | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX
+                       | ImGuiTableFlags.NoSavedSettings;
+
+        var colCount = showObjCol ? 9 : 8;
+        if (ImGui.BeginTable("##pvp_scoreboard", colCount, tableFlags, new Vector2(Chrome.CardInnerWidth, 0f)))
+        {
+            ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed, 28f * ts);
+            ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.WidthStretch, 1.4f);
+            ImGui.TableSetupColumn("K", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
+            ImGui.TableSetupColumn("D", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
+            ImGui.TableSetupColumn("A", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
+            ImGui.TableSetupColumn("Damage", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+            ImGui.TableSetupColumn("Taken", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
+            ImGui.TableSetupColumn("Healed", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
+            if (showObjCol)
+                ImGui.TableSetupColumn(objHeader, ImGuiTableColumnFlags.WidthFixed, 68f * ts);
+
+            ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
+            ImGui.TableSetColumnIndex(0);
+            ImGui.TextColored(Neon.Dim, "#");
+            ImGui.TableSetColumnIndex(1);
+            this.PvpSortHeader("Player", PvpSort.Name, rightAlign: false);
+            ImGui.TableSetColumnIndex(2);
+            this.PvpSortHeader("K", PvpSort.Kills, rightAlign: true);
+            ImGui.TableSetColumnIndex(3);
+            this.PvpSortHeader("D", PvpSort.Deaths, rightAlign: true);
+            ImGui.TableSetColumnIndex(4);
+            this.PvpSortHeader("A", PvpSort.Assists, rightAlign: true);
+            ImGui.TableSetColumnIndex(5);
+            this.PvpSortHeader("Damage", PvpSort.Damage, rightAlign: true);
+            ImGui.TableSetColumnIndex(6);
+            this.PvpSortHeader("Taken", PvpSort.Taken, rightAlign: true);
+            ImGui.TableSetColumnIndex(7);
+            this.PvpSortHeader("Healed", PvpSort.Healed, rightAlign: true);
+            if (showObjCol)
+            {
+                ImGui.TableSetColumnIndex(8);
+                this.PvpSortHeader(objHeader, PvpSort.Objective, rightAlign: true);
+            }
+
+            var lineH = ImGui.GetTextLineHeight();
+            var iconSz = lineH;
+
+            for (var i = 0; i < filtered.Count; i++)
+            {
+                var r = filtered[i];
+                var isSelected = r.Name == selected.Name;
+                var teamCol = Teams.TeamColour(board.TeamMode, r.Team);
+                var barCol = this.config.TeamColours ? teamCol : JobColours.For(r.Job, r.Name);
+
+                ImGui.TableNextRow();
+                if (r.IsSelf)
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, Neon.U(Neon.Accent with { W = 0.14f }));
+                else if (isSelected)
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, Neon.U(Neon.WellHover));
+
+                ImGui.TableSetColumnIndex(0);
+                ImGui.TextColored(Neon.Dim, $"{i + 1}");
+
+                ImGui.TableSetColumnIndex(1);
+                var cellPos = ImGui.GetCursorScreenPos();
+                var cellW = ImGui.GetContentRegionAvail().X;
+                dl.AddRectFilled(
+                    new Vector2(cellPos.X, cellPos.Y + 2f * s),
+                    new Vector2(cellPos.X + MathF.Max(3f, 3f * s), cellPos.Y + lineH - 2f * s),
+                    Neon.U(teamCol), 1.5f * s);
+                var cursorX = cellPos.X + 7f * s;
+                if (isFrontline && !string.IsNullOrEmpty(r.Alliance))
+                {
+                    using (Chrome.PushLabelFont())
+                    {
+                        var alH = ImGui.GetTextLineHeight();
+                        Chrome.TextAt(new Vector2(cursorX, cellPos.Y + (lineH - alH) * 0.5f), r.Alliance, Neon.Dim);
+                    }
+                    cursorX += 14f * ts;
+                }
+                JobIcons.Draw(r.Job, new Vector2(cursorX, cellPos.Y), iconSz);
+
+                var nameX = cursorX + iconSz + 6f * s;
+                var nameCol = r.IsSelf ? Neon.Accent : isSelected ? Neon.Body : Neon.Body;
+                var nameText = Chrome.Fit(r.Name, MathF.Max(40f, cellW - (nameX - cellPos.X) - 70f * ts));
+                Chrome.TextAt(new Vector2(nameX, cellPos.Y), nameText, nameCol);
+
+                if (!string.IsNullOrEmpty(r.World))
+                {
+                    var nameW = ImGui.CalcTextSize(nameText).X;
+                    using (Chrome.PushLabelFont())
+                    {
+                        var worldAvail = cellPos.X + cellW - (nameX + nameW + 6f * s);
+                        if (worldAvail > 28f * ts)
+                        {
+                            var worldText = Chrome.Fit(r.World, worldAvail);
+                            Chrome.TextAt(new Vector2(nameX + nameW + 6f * s, cellPos.Y + (lineH - ImGui.GetTextLineHeight()) * 0.5f),
+                                          worldText, Neon.Dim);
+                        }
+                    }
+                }
+
+                if (ImGui.InvisibleButton($"##pvp_row_{i}_{r.Name}", new Vector2(MathF.Max(20f, cellW), lineH)))
+                    this.who = r.Name;
+
+                ImGui.TableSetColumnIndex(2);
+                RightAligned(r.Kills.ToString());
+                ImGui.TableSetColumnIndex(3);
+                RightAligned(r.Deaths.ToString());
+                ImGui.TableSetColumnIndex(4);
+                RightAligned(r.Assists.ToString());
+
+                ImGui.TableSetColumnIndex(5);
+                var dmgPos = ImGui.GetCursorScreenPos();
+                var dmgRoom = ImGui.GetContentRegionAvail().X;
+                var dmgText = Format.Short(r.DamageDealt);
+                var dmgTextW = ImGui.CalcTextSize(dmgText).X;
+                var barAvail = MathF.Max(0f, dmgRoom - dmgTextW - 10f * s);
+                var barLen = maxDmg > 0 ? barAvail * (float)(r.DamageDealt / (double)maxDmg) : 0f;
+                if (barLen > 1f)
+                {
+                    var barH = MathF.Max(6f, lineH * 0.52f);
+                    var barTop = dmgPos.Y + (lineH - barH) * 0.5f;
+                    dl.AddRectFilled(new Vector2(dmgPos.X, barTop), new Vector2(dmgPos.X + barLen, barTop + barH),
+                                     Neon.U(barCol with { W = 0.85f }), 2f * s);
+                }
+                Chrome.TextAt(new Vector2(dmgPos.X + dmgRoom - dmgTextW, dmgPos.Y), dmgText, Neon.Body);
+                ImGui.Dummy(new Vector2(dmgRoom, lineH));
+
+                ImGui.TableSetColumnIndex(6);
+                RightAligned(Format.Short(r.DamageTaken));
+                ImGui.TableSetColumnIndex(7);
+                RightAligned(Format.Short(r.HpRestored));
+                if (showObjCol)
+                {
+                    ImGui.TableSetColumnIndex(8);
+                    RightAligned(FormatObj(r));
+                }
+            }
+
+            ImGui.EndTable();
+        }
+
+        Chrome.EndCard();
+    }
+
+    private void DrawPvpFilterPill(string label, int teamValue, Vector4 colour)
+    {
+        var s = Chrome.Scale;
+        var active = this.pvpTeamFilter == teamValue;
+        using (Chrome.PushLabelFont())
+        {
+            var textSize = ImGui.CalcTextSize(label);
+            var pillSize = new Vector2(textSize.X + 16f * s, textSize.Y + 6f * s);
+            var pos = ImGui.GetCursorScreenPos();
+            var dl = ImGui.GetWindowDrawList();
+
+            var clicked = ImGui.InvisibleButton($"##pvp_filter_{teamValue}", pillSize);
+            var hovered = ImGui.IsItemHovered();
+
+            var bg = active ? colour with { W = 0.22f } : hovered ? Neon.WellHover : Neon.Well;
+            var border = active ? colour with { W = 0.80f } : Neon.Edge;
+            dl.AddRectFilled(pos, pos + pillSize, Neon.U(bg), 6f * s);
+            dl.AddRect(pos, pos + pillSize, Neon.U(border), 6f * s, ImDrawFlags.None, MathF.Max(1f, s));
+            Chrome.TextAt(pos + new Vector2(8f * s, 3f * s), label, active ? colour : hovered ? Neon.Body : Neon.Dim);
+
+            if (clicked) this.pvpTeamFilter = teamValue;
+        }
+    }
+
+    private void PvpSortHeader(string label, PvpSort column, bool rightAlign)
+    {
+        var active = this.pvpSort == column;
+        var text = active ? (this.pvpSortAsc ? $"{label} ^" : $"{label} v") : label;
+        var avail = ImGui.GetContentRegionAvail().X;
+        var size = ImGui.CalcTextSize(text);
+
+        if (rightAlign && avail > size.X)
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + avail - size.X);
+
+        var pos = ImGui.GetCursorScreenPos();
+        if (ImGui.InvisibleButton($"##pvp_hdr_{column}", new Vector2(MathF.Max(size.X, 16f), size.Y)))
+        {
+            if (this.pvpSort == column)
+                this.pvpSortAsc = !this.pvpSortAsc;
+            else
+            {
+                this.pvpSort = column;
+                this.pvpSortAsc = column == PvpSort.Name;
+            }
+        }
+        var hovered = ImGui.IsItemHovered();
+        Chrome.TextAt(pos, text, active ? Neon.Accent : hovered ? Neon.Body : Neon.Dim);
+    }
+
+    private static int ParseCrystalSeconds(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return 0;
+        var parts = text.Split(':');
+        return parts.Length == 2 && int.TryParse(parts[0], out var m) && int.TryParse(parts[1], out var s)
+            ? m * 60 + s
+            : 0;
     }
 
     public void Dispose()

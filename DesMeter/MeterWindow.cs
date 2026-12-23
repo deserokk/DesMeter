@@ -134,7 +134,19 @@ internal sealed class MeterWindow : Window
         && !Plugin.Condition[ConditionFlag.OccupiedInEvent]
         && !Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene]
-        && !Plugin.Condition[ConditionFlag.WatchingCutscene78];
+        && !Plugin.Condition[ConditionFlag.WatchingCutscene78]
+        && (!this.Settings.HideWhenEmpty
+            || !this.link.Connected
+            || this.panel != Panel.None
+            || this.ActiveSnapshot() is { Rows.Count: > 0 });
+
+    private Snapshot? ActiveSnapshot()
+    {
+        var wholeMatch = this.Settings.PvpWholeMatch && Plugin.PvpMatch;
+        return this.overall
+            ? this.link.History.Overall()
+            : this.pinned ?? (wholeMatch ? this.link.History.Match : this.link.Current);
+    }
 
     public override void PreDraw()
     {
@@ -214,13 +226,9 @@ internal sealed class MeterWindow : Window
             return;
         }
 
-        var wholeMatch = this.Settings.PvpWholeMatch && Plugin.PvpMatch;
-
         if (this.link.Stalled) this.DrawStalled();
 
-        this.DrawMeter(this.overall
-            ? this.link.History.Overall()
-            : this.pinned ?? (wholeMatch ? this.link.History.Match : this.link.Current));
+        this.DrawMeter(this.ActiveSnapshot());
     }
 
     private void DrawStalled()
