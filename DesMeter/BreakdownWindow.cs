@@ -35,7 +35,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
     private readonly HashSet<string> expanded = new(StringComparer.Ordinal);
 
-    private enum PvpSort { Damage, Taken, Healed, Kills, Deaths, Assists, Objective, Name }
+    private enum PvpSort { Damage, Taken, Healed, Kills, Deaths, Assists, Objective, Grade, Name }
     private int pvpTeamFilter = -1;
     private PvpSort pvpSort = PvpSort.Damage;
     private bool pvpSortAsc;
@@ -1395,6 +1395,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var selected = board.Rows.Find(r => r.Name == this.who)
                     ?? board.Rows.Find(r => r.IsSelf)
                     ?? board.Rows[0];
+        var selGrade = PvpGrades.Evaluate(selected, board.TeamMode, board.DurationSeconds);
 
         Chrome.BeginCard();
         var spotHeader = selected.Name;
@@ -1407,25 +1408,31 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         ImGui.Dummy(new Vector2(0f, 6f * s));
 
-        var spotW = (Chrome.CardInnerWidth - gap * 3f) / 4f;
         var spotH = 74f * s;
+        var emblemW = 92f * s;
+        var spotW = (Chrome.CardInnerWidth - emblemW - gap * 4f) / 4f;
         var spotOrigin = ImGui.GetCursorScreenPos();
         var spotCol = this.config.TeamColours
             ? Teams.TeamColour(board.TeamMode, selected.Team)
             : JobColours.For(selected.Job, selected.Name);
 
+        DrawPvpGradeEmblem(dl, spotOrigin, emblemW, spotH, selGrade);
+        if (ImGui.IsMouseHoveringRect(spotOrigin, spotOrigin + new Vector2(emblemW, spotH)))
+            ImGui.SetTooltip(selGrade.Tooltip);
+
+        var tilesX = spotOrigin.X + emblemW + gap;
         var kda = (selected.Kills + selected.Assists) / Math.Max(1.0, selected.Deaths);
-        DrawHeroTile(dl, spotOrigin, spotW, spotH, spotCol,
+        DrawHeroTile(dl, new Vector2(tilesX, spotOrigin.Y), spotW, spotH, spotCol,
                      "K / D / A", $"{selected.Kills} / {selected.Deaths} / {selected.Assists}", Neon.Body,
                      $"KDA {kda:0.00}  ·  {selected.Job}");
 
         var teamDmg = selected.Team >= 0 && selected.Team < teamDmgTotals.Length ? teamDmgTotals[selected.Team] : 0L;
         var teamShare = teamDmg > 0 ? selected.DamageDealt * 100.0 / teamDmg : 0.0;
-        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap), spotOrigin.Y), spotW, spotH, Neon.Accent,
+        DrawHeroTile(dl, new Vector2(tilesX + (spotW + gap), spotOrigin.Y), spotW, spotH, Neon.Accent,
                      "Damage Dealt", Format.Short(selected.DamageDealt), Neon.Accent,
                      $"{Format.Short(selected.DamageDealt / seconds)}/s  ·  {teamShare:0.0}% team");
 
-        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap) * 2f, spotOrigin.Y), spotW, spotH, Neon.Green,
+        DrawHeroTile(dl, new Vector2(tilesX + (spotW + gap) * 2f, spotOrigin.Y), spotW, spotH, Neon.Green,
                      "HP Restored", Format.Short(selected.HpRestored), Neon.Green,
                      $"{Format.Short(selected.HpRestored / seconds)}/s");
 
@@ -1448,7 +1455,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var objSub = showObjCol
             ? $"{objHeader} {FormatObj(selected)}"
             : $"{Format.Short(selected.DamageTaken / seconds)}/s taken";
-        DrawHeroTile(dl, new Vector2(spotOrigin.X + (spotW + gap) * 3f, spotOrigin.Y), spotW, spotH, Neon.Amber,
+        DrawHeroTile(dl, new Vector2(tilesX + (spotW + gap) * 3f, spotOrigin.Y), spotW, spotH, Neon.Amber,
                      "Damage Taken", Format.Short(selected.DamageTaken), Neon.Body,
                      objSub);
 
@@ -1477,11 +1484,16 @@ internal sealed class BreakdownWindow : Window, IDisposable
             if (r.DamageDealt > maxDmg) maxDmg = r.DamageDealt;
         }
 
+        var grades = new Dictionary<string, PvpGradeResult>(filtered.Count, StringComparer.Ordinal);
+        foreach (var r in filtered)
+            grades[r.Name] = PvpGrades.Evaluate(r, board.TeamMode, board.DurationSeconds);
+
         filtered.Sort((a, b) =>
         {
             var cmp = this.pvpSort switch
             {
                 PvpSort.Name => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase),
+                PvpSort.Grade => grades[a.Name].Score.CompareTo(grades[b.Name].Score),
                 PvpSort.Kills => a.Kills.CompareTo(b.Kills),
                 PvpSort.Deaths => a.Deaths.CompareTo(b.Deaths),
                 PvpSort.Assists => a.Assists.CompareTo(b.Assists),
@@ -1500,11 +1512,12 @@ internal sealed class BreakdownWindow : Window, IDisposable
                        | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX
                        | ImGuiTableFlags.NoSavedSettings;
 
-        var colCount = showObjCol ? 9 : 8;
+        var colCount = showObjCol ? 10 : 9;
         if (ImGui.BeginTable("##pvp_scoreboard", colCount, tableFlags, new Vector2(Chrome.CardInnerWidth, 0f)))
         {
             ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed, 28f * ts);
             ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.WidthStretch, 1.4f);
+            ImGui.TableSetupColumn("Grade", ImGuiTableColumnFlags.WidthFixed, 46f * ts);
             ImGui.TableSetupColumn("K", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
             ImGui.TableSetupColumn("D", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
             ImGui.TableSetupColumn("A", ImGuiTableColumnFlags.WidthFixed, 34f * ts);
@@ -1520,20 +1533,22 @@ internal sealed class BreakdownWindow : Window, IDisposable
             ImGui.TableSetColumnIndex(1);
             this.PvpSortHeader("Player", PvpSort.Name, rightAlign: false);
             ImGui.TableSetColumnIndex(2);
-            this.PvpSortHeader("K", PvpSort.Kills, rightAlign: true);
+            this.PvpSortHeader("Grade", PvpSort.Grade, rightAlign: true);
             ImGui.TableSetColumnIndex(3);
-            this.PvpSortHeader("D", PvpSort.Deaths, rightAlign: true);
+            this.PvpSortHeader("K", PvpSort.Kills, rightAlign: true);
             ImGui.TableSetColumnIndex(4);
-            this.PvpSortHeader("A", PvpSort.Assists, rightAlign: true);
+            this.PvpSortHeader("D", PvpSort.Deaths, rightAlign: true);
             ImGui.TableSetColumnIndex(5);
-            this.PvpSortHeader("Damage", PvpSort.Damage, rightAlign: true);
+            this.PvpSortHeader("A", PvpSort.Assists, rightAlign: true);
             ImGui.TableSetColumnIndex(6);
-            this.PvpSortHeader("Taken", PvpSort.Taken, rightAlign: true);
+            this.PvpSortHeader("Damage", PvpSort.Damage, rightAlign: true);
             ImGui.TableSetColumnIndex(7);
+            this.PvpSortHeader("Taken", PvpSort.Taken, rightAlign: true);
+            ImGui.TableSetColumnIndex(8);
             this.PvpSortHeader("Healed", PvpSort.Healed, rightAlign: true);
             if (showObjCol)
             {
-                ImGui.TableSetColumnIndex(8);
+                ImGui.TableSetColumnIndex(9);
                 this.PvpSortHeader(objHeader, PvpSort.Objective, rightAlign: true);
             }
 
@@ -1598,14 +1613,41 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 if (ImGui.InvisibleButton($"##pvp_row_{i}_{r.Name}", new Vector2(MathF.Max(20f, cellW), lineH)))
                     this.who = r.Name;
 
+                var g = grades[r.Name];
                 ImGui.TableSetColumnIndex(2);
-                RightAligned(r.Kills.ToString());
+                var gPos = ImGui.GetCursorScreenPos();
+                var gAvail = ImGui.GetContentRegionAvail().X;
+                var gTextW = ImGui.CalcTextSize(g.Letter).X;
+                var gIsS = g.Letter is "S" or "S+";
+                if (gIsS)
+                {
+                    var pulse = 0.78f + 0.22f * MathF.Sin((float)ImGui.GetTime() * (g.Letter == "S+" ? 4.2f : 2.6f));
+                    var pillW = MathF.Max(gTextW + 10f * s, 28f * ts);
+                    var pillMin = new Vector2(gPos.X + MathF.Max(0f, gAvail - pillW), gPos.Y);
+                    var pillMax = new Vector2(pillMin.X + pillW, gPos.Y + lineH);
+                    dl.AddRectFilled(pillMin, pillMax, Neon.U(g.Colour with { W = (g.Letter == "S+" ? 0.22f : 0.14f) * pulse }), 4f * s);
+                    dl.AddRect(pillMin, pillMax, Neon.U(g.Colour with { W = (g.Letter == "S+" ? 0.85f : 0.55f) * pulse }), 4f * s, ImDrawFlags.None, MathF.Max(1f, s));
+                    var tx = pillMin.X + (pillW - gTextW) * 0.5f;
+                    Chrome.TextAt(new Vector2(tx + 1f, gPos.Y + 1f), g.Letter, new Vector4(0f, 0f, 0f, 0.75f));
+                    Chrome.TextAt(new Vector2(tx, gPos.Y), g.Letter, g.Colour);
+                    ImGui.Dummy(new Vector2(gAvail, lineH));
+                }
+                else
+                {
+                    ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, gAvail - gTextW));
+                    ImGui.TextColored(g.Colour, g.Letter);
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(g.Tooltip);
+
                 ImGui.TableSetColumnIndex(3);
-                RightAligned(r.Deaths.ToString());
+                RightAligned(r.Kills.ToString());
                 ImGui.TableSetColumnIndex(4);
+                RightAligned(r.Deaths.ToString());
+                ImGui.TableSetColumnIndex(5);
                 RightAligned(r.Assists.ToString());
 
-                ImGui.TableSetColumnIndex(5);
+                ImGui.TableSetColumnIndex(6);
                 var dmgPos = ImGui.GetCursorScreenPos();
                 var dmgRoom = ImGui.GetContentRegionAvail().X;
                 var dmgText = Format.Short(r.DamageDealt);
@@ -1622,13 +1664,13 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 Chrome.TextAt(new Vector2(dmgPos.X + dmgRoom - dmgTextW, dmgPos.Y), dmgText, Neon.Body);
                 ImGui.Dummy(new Vector2(dmgRoom, lineH));
 
-                ImGui.TableSetColumnIndex(6);
-                RightAligned(Format.Short(r.DamageTaken));
                 ImGui.TableSetColumnIndex(7);
+                RightAligned(Format.Short(r.DamageTaken));
+                ImGui.TableSetColumnIndex(8);
                 RightAligned(Format.Short(r.HpRestored));
                 if (showObjCol)
                 {
-                    ImGui.TableSetColumnIndex(8);
+                    ImGui.TableSetColumnIndex(9);
                     RightAligned(FormatObj(r));
                 }
             }
@@ -1686,6 +1728,140 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
         var hovered = ImGui.IsItemHovered();
         Chrome.TextAt(pos, text, active ? Neon.Accent : hovered ? Neon.Body : Neon.Dim);
+    }
+
+    private static void DrawPvpGradeEmblem(ImDrawListPtr dl, Vector2 min, float w, float h, PvpGradeResult grade)
+    {
+        var s = Chrome.Scale;
+        var max = new Vector2(min.X + w, min.Y + h);
+        var center = new Vector2(min.X + w * 0.5f, min.Y + h * 0.5f);
+        var rounding = 8f * s;
+        var col = grade.Colour;
+        var isSPlus = grade.Letter == "S+";
+        var isS = grade.Letter == "S";
+        var t = (float)ImGui.GetTime();
+
+        if (isSPlus || isS)
+        {
+            var pulse = 0.65f + 0.35f * MathF.Sin(t * (isSPlus ? 4.0f : 2.5f));
+            var spread = (isSPlus ? 4.5f : 2.5f) * s;
+            dl.AddRectFilled(
+                new Vector2(min.X - spread, min.Y - spread),
+                new Vector2(max.X + spread, max.Y + spread),
+                Neon.U(col with { W = (isSPlus ? 0.16f : 0.09f) * pulse }),
+                rounding + spread);
+        }
+
+        dl.AddRectFilled(min, max, Neon.U(Neon.Bezel), rounding);
+
+        dl.PushClipRect(min, max, true);
+        if (isSPlus || isS)
+        {
+            var pulse = 0.72f + 0.28f * MathF.Sin(t * (isSPlus ? 3.8f : 2.2f));
+            var topGlow = Neon.U(col with { W = (isSPlus ? 0.28f : 0.18f) * pulse });
+            var botGlow = Neon.U(col with { W = isSPlus ? 0.06f : 0.03f });
+            dl.AddRectFilledMultiColor(min, max, topGlow, topGlow, botGlow, botGlow);
+
+            var cycle = isSPlus ? 2.4f : 3.6f;
+            var phase = (t % cycle) / cycle;
+            if (phase < 0.55f)
+            {
+                var p = phase / 0.55f;
+                var sweepX = min.X - w * 0.6f + (w * 2.2f) * p;
+                var band = (isSPlus ? 18f : 12f) * s;
+                var skew = 26f * s;
+                var sheenAlpha = (isSPlus ? 0.26f : 0.14f) * MathF.Sin(p * MathF.PI);
+                var sheenCol = Neon.U(new Vector4(1f, 0.97f, 0.85f, sheenAlpha));
+                dl.AddQuadFilled(
+                    new Vector2(sweepX, min.Y),
+                    new Vector2(sweepX + band, min.Y),
+                    new Vector2(sweepX + band - skew, max.Y),
+                    new Vector2(sweepX - skew, max.Y),
+                    sheenCol);
+            }
+
+            if (isSPlus)
+            {
+                DrawStarGlint(dl, new Vector2(min.X + 14f * s, min.Y + 16f * s), 5.5f * s,
+                              0.45f + 0.55f * MathF.Sin(t * 5.2f), col);
+                DrawStarGlint(dl, new Vector2(max.X - 13f * s, min.Y + 22f * s), 4.5f * s,
+                              0.45f + 0.55f * MathF.Sin(t * 5.2f + 2.1f), col);
+                DrawStarGlint(dl, new Vector2(max.X - 16f * s, max.Y - 16f * s), 4.0f * s,
+                              0.45f + 0.55f * MathF.Sin(t * 5.2f + 4.2f), col);
+            }
+        }
+        else
+        {
+
+            dl.AddRectFilled(min, new Vector2(max.X, min.Y + MathF.Max(2f, 2f * s)), Neon.U(col with { W = 0.75f }));
+        }
+        dl.PopClipRect();
+
+        if (isSPlus || isS)
+        {
+            var pulse = 0.75f + 0.25f * MathF.Sin(t * (isSPlus ? 4.0f : 2.5f));
+            dl.AddRect(min, max, Neon.U(col with { W = (isSPlus ? 0.95f : 0.75f) * pulse }),
+                       rounding, ImDrawFlags.None, MathF.Max(1.5f, (isSPlus ? 2.0f : 1.5f) * s));
+            if (isSPlus)
+            {
+                var inset = 3f * s;
+                dl.AddRect(new Vector2(min.X + inset, min.Y + inset),
+                           new Vector2(max.X - inset, max.Y - inset),
+                           Neon.U(new Vector4(1f, 0.95f, 0.75f, 0.35f * pulse)),
+                           MathF.Max(2f, rounding - inset), ImDrawFlags.None, MathF.Max(1f, s));
+            }
+        }
+        else
+        {
+            dl.AddRect(min, max, Neon.U(Neon.Edge), rounding, ImDrawFlags.None, MathF.Max(1f, s));
+        }
+
+        var font = ImGui.GetFont();
+        var baseSize = MathF.Max(1f, ImGui.GetFontSize());
+        var bigSize = (isSPlus ? 34f : isS ? 32f : 28f) * Chrome.TextScale;
+        var letterSz = ImGui.CalcTextSize(grade.Letter) * (bigSize / baseSize);
+        var letterPos = new Vector2(center.X - letterSz.X * 0.5f, min.Y + (h - 14f * s - letterSz.Y) * 0.5f + 2f * s);
+
+        if (isSPlus || isS)
+        {
+            dl.AddText(font, bigSize, letterPos + new Vector2(0f, 0f), Neon.U(col with { W = 0.30f }), grade.Letter);
+            dl.AddText(font, bigSize, letterPos + new Vector2(2f * s, 2f * s), Neon.U(new Vector4(0f, 0f, 0f, 0.85f)), grade.Letter);
+        }
+        else
+        {
+            dl.AddText(font, bigSize, letterPos + new Vector2(1.5f * s, 1.5f * s), Neon.U(new Vector4(0f, 0f, 0f, 0.70f)), grade.Letter);
+        }
+        dl.AddText(font, bigSize, letterPos, Neon.U(isSPlus ? new Vector4(1f, 0.93f, 0.55f, 1f) : col), grade.Letter);
+
+        using (Chrome.PushLabelFont())
+        {
+            var sub = $"{grade.Score:0.00}x";
+            var subSz = ImGui.CalcTextSize(sub);
+            Chrome.TextAt(new Vector2(center.X - subSz.X * 0.5f, max.Y - subSz.Y - 6f * s),
+                          sub, isSPlus ? col : Neon.Dim);
+        }
+    }
+
+    private static void DrawStarGlint(ImDrawListPtr dl, Vector2 c, float r, float alpha, Vector4 col)
+    {
+        if (alpha <= 0.05f) return;
+        var inner = r * 0.24f;
+        var cBright = Neon.U(new Vector4(1f, 0.98f, 0.85f, alpha));
+        var cSoft = Neon.U(col with { W = alpha * 0.55f });
+
+        dl.AddQuadFilled(
+            new Vector2(c.X, c.Y - r),
+            new Vector2(c.X + inner, c.Y),
+            new Vector2(c.X, c.Y + r),
+            new Vector2(c.X - inner, c.Y),
+            cBright);
+        dl.AddQuadFilled(
+            new Vector2(c.X - r, c.Y),
+            new Vector2(c.X, c.Y + inner),
+            new Vector2(c.X + r, c.Y),
+            new Vector2(c.X, c.Y - inner),
+            cBright);
+        dl.AddCircleFilled(c, inner * 1.4f, cSoft);
     }
 
     private static int ParseCrystalSeconds(string text)
