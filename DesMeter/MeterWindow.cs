@@ -551,9 +551,11 @@ internal sealed class MeterWindow : Window
 
         this.view.Clear();
 
-        var sourceRows = metric == Metric.Rdps && snap.RdpsReady && snap.RdpsRows is { } stamped
+        var rawSource = metric == Metric.Rdps && snap.RdpsReady && snap.RdpsRows is { } stamped
             ? stamped
             : snap.Rows;
+        var hadNpc = rawSource.Exists(IinactLink.IsNpc);
+        var sourceRows = hadNpc ? rawSource.Where(r => !IinactLink.IsNpc(r)).ToList() : rawSource;
 
         this.viewDenominator = 0;
         this.viewRate = metric switch
@@ -563,18 +565,7 @@ internal sealed class MeterWindow : Window
             _ => 0,
         };
 
-        if (!this.Settings.CountLimitBreak
-            && sourceRows.FirstOrDefault(r => IsLimitBreak(r.Name)) is { } limitBreak)
-        {
-            foreach (var r in sourceRows)
-                if (!IsLimitBreak(r.Name))
-                    this.viewDenominator += Value(r, metric);
-
-            if (snap.DurationSeconds > 0)
-                this.viewRate -= Value(limitBreak, metric) / snap.DurationSeconds;
-        }
-
-        if (metric is Metric.DamageTaken or Metric.HealingTaken || (metric == Metric.Rdps && snap.RdpsReady))
+        if (hadNpc || metric is Metric.DamageTaken or Metric.HealingTaken || (metric == Metric.Rdps && snap.RdpsReady))
         {
             this.viewDenominator = 0;
             foreach (var r in sourceRows)
@@ -583,6 +574,16 @@ internal sealed class MeterWindow : Window
 
             if (snap.DurationSeconds > 0)
                 this.viewRate = this.viewDenominator / snap.DurationSeconds;
+        }
+        else if (!this.Settings.CountLimitBreak
+            && sourceRows.FirstOrDefault(r => IsLimitBreak(r.Name)) is { } limitBreak)
+        {
+            foreach (var r in sourceRows)
+                if (!IsLimitBreak(r.Name))
+                    this.viewDenominator += Value(r, metric);
+
+            if (snap.DurationSeconds > 0)
+                this.viewRate -= Value(limitBreak, metric) / snap.DurationSeconds;
         }
 
         var denominator = this.viewDenominator;

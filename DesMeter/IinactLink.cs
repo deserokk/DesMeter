@@ -358,12 +358,23 @@ internal sealed class IinactLink : IDisposable
         }
     }
 
+    internal static bool IsNpc(MeterRow r)
+    {
+        if (!string.IsNullOrEmpty(r.Job)) return false;
+        if (r.IsSelf) return false;
+        if (r.Name.Equals("Limit Break", StringComparison.OrdinalIgnoreCase)) return false;
+        var open = r.Name.LastIndexOf(" (", StringComparison.Ordinal);
+        if (open > 0 && r.Name.EndsWith(')')) return false;
+        return true;
+    }
+
     private static Snapshot Build(JObject data, string localName, string firstTarget)
     {
         var encounter = data["Encounter"] as JObject;
         var combatants = data["Combatant"] as JObject;
 
         var rows = new List<MeterRow>();
+        var droppedNpc = false;
 
         if (combatants != null)
         {
@@ -374,7 +385,7 @@ internal sealed class IinactLink : IDisposable
                 var isSelf = name.Equals("YOU", StringComparison.OrdinalIgnoreCase)
                           || (localName.Length > 0 && name.Equals(localName, StringComparison.OrdinalIgnoreCase));
 
-                rows.Add(new MeterRow(
+                var row = new MeterRow(
                     name,
                     c["Job"]?.ToString().ToUpperInvariant() ?? string.Empty,
                     Num(c, "encdps"),
@@ -393,8 +404,35 @@ internal sealed class IinactLink : IDisposable
                     DamageTaken = Num(c, "damagetaken"),
                     HealsTaken = Num(c, "healstaken"),
                     MaxHit = c["maxhit"]?.ToString() ?? string.Empty,
-                });
+                };
+
+                if (IsNpc(row))
+                {
+                    droppedNpc = true;
+                    continue;
+                }
+
+                rows.Add(row);
             }
+        }
+
+        var durationSec = encounter != null ? (int)Num(encounter, "DURATION") : 0;
+        var totalDamage = encounter != null ? Num(encounter, "damage") : 0;
+        var raidDps = encounter != null ? Num(encounter, "encdps") : 0;
+        var raidHps = encounter != null ? Num(encounter, "enchps") : 0;
+
+        if (droppedNpc)
+        {
+            var secs = Math.Max(1, durationSec);
+            totalDamage = rows.Sum(r => r.Damage);
+            var totalHealed = rows.Sum(r => r.Healed);
+            raidDps = totalDamage / secs;
+            raidHps = totalHealed / secs;
+            rows = rows.Select(r => r with
+            {
+                DamagePct = totalDamage > 0 ? r.Damage / totalDamage * 100d : 0d,
+                HealedPct = totalHealed > 0 ? r.Healed / totalHealed * 100d : 0d,
+            }).ToList();
         }
 
         return new Snapshot
@@ -402,12 +440,12 @@ internal sealed class IinactLink : IDisposable
             Title = Name(encounter?["title"]?.ToString(), firstTarget),
             Zone = encounter?["CurrentZoneName"]?.ToString() ?? string.Empty,
             Duration = encounter?["duration"]?.ToString() ?? string.Empty,
-            DurationSeconds = encounter != null ? (int)Num(encounter, "DURATION") : 0,
-            RaidDps = encounter != null ? Num(encounter, "encdps") : 0,
-            TotalDamage = encounter != null ? Num(encounter, "damage") : 0,
+            DurationSeconds = durationSec,
+            RaidDps = raidDps,
+            TotalDamage = totalDamage,
             MaxDamage = rows.Count > 0 ? rows.Max(r => r.Damage) : 0,
             MaxHealed = rows.Count > 0 ? rows.Max(r => r.Healed) : 0,
-            RaidHps = encounter != null ? Num(encounter, "enchps") : 0,
+            RaidHps = raidHps,
             Rows = rows,
         };
     }

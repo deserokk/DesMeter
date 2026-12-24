@@ -90,7 +90,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 : LogReader.ReadAsync(from, this.localName(), this.cancel.Token);
         }
 
-        if (from.Rows.Find(r => r.Name == this.who) is null
+        if ((from.Rows.Find(r => r.Name == this.who) is not { } picked || IinactLink.IsNpc(picked))
             && from.Rows.Find(r => r.IsSelf) is { } selfRow)
             this.who = selfRow.Name;
     }
@@ -264,10 +264,12 @@ internal sealed class BreakdownWindow : Window, IDisposable
             if (this.snapshot is { Rows.Count: > 0 } sSnap)
             {
                 var total = 0d;
-                foreach (var r in sSnap.Rows) total += r.Damage;
+                foreach (var r in sSnap.Rows)
+                    if (!IinactLink.IsNpc(r)) total += r.Damage;
 
                 foreach (var row in sSnap.Rows)
                 {
+                    if (IinactLink.IsNpc(row)) continue;
                     ImGui.SetCursorPosX(railPadX);
                     if (this.PlayerRow(row, row.Name == this.who, rowW, total))
                         this.who = row.Name;
@@ -773,6 +775,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         foreach (var r in snap.Rows)
         {
+            if (IinactLink.IsNpc(r)) continue;
             var disp = this.Display(r.Name);
             var found = fight.Rdps.TryGetValue(disp, out var s0) ? s0 : null;
             var delta = found is not null ? found.BuffsGiven - found.BuffsReceived : 0;
@@ -894,7 +897,8 @@ internal sealed class BreakdownWindow : Window, IDisposable
             var selected = view == this.view;
 
             var total = 0d;
-            foreach (var r in snap.Rows) total += Math.Max(0, this.ValueOf(r, view));
+            foreach (var r in snap.Rows)
+                if (!IinactLink.IsNpc(r)) total += Math.Max(0, this.ValueOf(r, view));
 
             var hovered = this.PieHit(snap, view, centre, radius, total, out var inside);
 
@@ -908,6 +912,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
                 foreach (var r in snap.Rows)
                 {
+                    if (IinactLink.IsNpc(r)) continue;
                     var value = this.ValueOf(r, view);
                     if (value <= 0) continue;
 
@@ -982,6 +987,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
         foreach (var r in snap.Rows)
         {
+            if (IinactLink.IsNpc(r)) continue;
             var value = this.ValueOf(r, view);
             if (value <= 0) continue;
 
