@@ -285,8 +285,11 @@ internal sealed class MeterWindow : Window
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + avail);
         ImGui.TextColored(new Vector4(1f, 0.78f, 0.28f, 0.95f), this.link.Trouble ?? "Connecting to IINACT...");
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
-        ImGui.TextColored(Dim, "DesMeter requires IINACT to read combat data.");
+        if (!this.link.IinactInstalled)
+        {
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+            ImGui.TextColored(Dim, "DesMeter requires IINACT to read combat data.");
+        }
         if (!string.IsNullOrEmpty(IinactInstaller.Status))
         {
             ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
@@ -295,25 +298,28 @@ internal sealed class MeterWindow : Window
         }
         ImGui.PopTextWrapPos();
 
-        ImGui.Dummy(new Vector2(0f, 4f));
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
-        ImGui.BeginDisabled(IinactInstaller.Busy);
-        if (ImGui.SmallButton(IinactInstaller.Busy ? "Installing IINACT..." : "Install IINACT"))
-            IinactInstaller.StartInstall();
-        ImGui.EndDisabled();
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
-
-        ImGui.SameLine(0f, 6f);
-        var copied = DateTime.UtcNow < this.copiedRepoUntil;
-        if (ImGui.SmallButton(copied ? "Copied URL" : "Copy Repo URL"))
+        if (!this.link.IinactInstalled)
         {
-            ImGui.SetClipboardText(IinactLink.RepoUrl);
-            this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
-        }
+            ImGui.Dummy(new Vector2(0f, 4f));
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+            ImGui.BeginDisabled(IinactInstaller.Busy);
+            if (ImGui.SmallButton(IinactInstaller.Busy ? "Installing IINACT..." : "Install IINACT"))
+                IinactInstaller.StartInstall();
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
 
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"{IinactLink.RepoUrl}\nManual fallback: paste into Custom Plugin Repositories in Dalamud Settings.");
+            ImGui.SameLine(0f, 6f);
+            var copied = DateTime.UtcNow < this.copiedRepoUntil;
+            if (ImGui.SmallButton(copied ? "Copied URL" : "Copy Repo URL"))
+            {
+                ImGui.SetClipboardText(IinactLink.RepoUrl);
+                this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
+            }
+
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"{IinactLink.RepoUrl}\nManual fallback: paste into Custom Plugin Repositories in Dalamud Settings.");
+        }
     }
 
     internal void ResetView()

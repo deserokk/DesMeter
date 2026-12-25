@@ -9,6 +9,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
+using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Interface.Textures;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -32,14 +33,16 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IDataManager Data { get; private set; } = null!;
     [PluginService] internal static ITextureProvider Textures { get; private set; } = null!;
     [PluginService] internal static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
+    [PluginService] internal static INotificationManager Notifications { get; private set; } = null!;
 
     private const string CommandName = "/desmeter";
 
     private DateTime nextNameCheck = DateTime.MinValue;
-
-    private readonly Dictionary<uint, uint> enemyHp = new();
-    private DateTime nextHpScan = DateTime.MinValue;
-    private DateTime lastEnemyHit = DateTime.MinValue;
+    private DateTime nextHeartbeat = DateTime.MinValue;
+    private string lastLogPath = string.Empty;
+    private long lastLogOffset;
+    private bool sawLogGrowth;
+    private int staleCombatTicks;
     private bool wasInCombat;
     private DateTime pendingRdpsAt = DateTime.MinValue;
 
@@ -170,7 +173,7 @@ public sealed class Plugin : IDalamudPlugin
         Teams.Scan();
         this.WatchToggleKey();
         var inCombat = Condition[ConditionFlag.InCombat];
-        if (!this.wasInCombat && inCombat)
+        if (!this.wasInCombat && inCombat && this.link.Connected && !this.link.Stalled)
         {
             var reopened = false;
             foreach (var m in this.meters)
@@ -198,6 +201,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         this.recorder.Tick(inCombat, PvpMatch);
+        this.CheckIinactHeartbeat(inCombat);
         this.NoteTarget();
     }
 
@@ -210,29 +214,50 @@ public sealed class Plugin : IDalamudPlugin
             this.link.FirstTarget = target.Name.TextValue;
     }
 
-    private void ScanEnemies(bool inCombat)
+    private void CheckIinactHeartbeat(bool inCombat)
     {
-        if (!inCombat)
+        if (!this.link.Connected)
         {
-            this.enemyHp.Clear();
+            this.staleCombatTicks = 0;
             return;
         }
 
-        var now = DateTime.UtcNow;
-        if (now < this.nextHpScan) return;
-        this.nextHpScan = now.AddMilliseconds(250);
-
-        foreach (var obj in Objects)
+        if (!inCombat)
         {
-            if (obj is not IBattleNpc npc) continue;
-            if (npc.BattleNpcKind is BattleNpcSubKind.NpcPartyMember or BattleNpcSubKind.Pet) continue;
+            this.staleCombatTicks = 0;
+        }
 
-            var hp = npc.CurrentHp;
+        var now = DateTime.UtcNow;
+        if (now < this.nextHeartbeat) return;
+        this.nextHeartbeat = now.AddSeconds(20);
 
-            if (this.enemyHp.TryGetValue(npc.EntityId, out var was) && hp < was)
-                this.lastEnemyHit = now;
+        var (path, offset) = LogAnchor.Current();
+        if (string.IsNullOrEmpty(path)) return;
 
-            this.enemyHp[npc.EntityId] = hp;
+        if (!string.Equals(path, this.lastLogPath, StringComparison.OrdinalIgnoreCase) || offset > this.lastLogOffset)
+        {
+            if (this.lastLogPath.Length > 0) this.sawLogGrowth = true;
+            this.lastLogPath = path;
+            this.lastLogOffset = offset;
+            this.staleCombatTicks = 0;
+            this.link.Stalled = false;
+            return;
+        }
+
+        if (!inCombat || !this.sawLogGrowth) return;
+
+        this.staleCombatTicks++;
+        if (this.staleCombatTicks >= 2 && !this.link.Stalled)
+        {
+            this.link.Stalled = true;
+            Notifications.AddNotification(new Notification
+            {
+                Title = "DesMeter",
+                Content = "IINACT stopped receiving combat data. Reload IINACT or restart the game.",
+                Type = NotificationType.Warning,
+                InitialDuration = TimeSpan.FromSeconds(8),
+            });
+            Probe.Line("iinact heartbeat stalled: 0 new log bytes across 40s in combat");
         }
     }
 

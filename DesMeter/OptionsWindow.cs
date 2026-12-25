@@ -232,26 +232,33 @@ internal sealed class OptionsWindow : Window
         ImGui.SetCursorScreenPos(new Vector2(dotPos.X + 14f * s, dotPos.Y));
         ImGui.TextColored(Neon.Amber, this.link.Trouble ?? "IINACT is not running.");
 
-        ImGui.TextColored(Neon.Dim, "DesMeter requires IINACT to read combat data.");
-        if (!string.IsNullOrEmpty(IinactInstaller.Status))
-            ImGui.TextColored(IinactInstaller.Failed ? Neon.Red : Neon.Green, IinactInstaller.Status);
-        ImGui.Spacing();
-
-        if (Chrome.NeonButton(IinactInstaller.Busy ? "Installing IINACT...##dm_banner_inst" : "Install IINACT##dm_banner_inst",
-                              Neon.Green, primary: true, disabled: IinactInstaller.Busy))
-            IinactInstaller.StartInstall();
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
-
-        ImGui.SameLine(0f, 8f * s);
-        var copied = DateTime.UtcNow < this.copiedRepoUntil;
-        if (Chrome.NeonButton(copied ? "Copied Repo URL##dm_banner_copy" : "Copy Repo URL##dm_banner_copy",
-                              copied ? Neon.Green : Neon.Dim, primary: false))
+        if (!this.link.IinactInstalled)
         {
-            ImGui.SetClipboardText(IinactLink.RepoUrl);
-            this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
+            ImGui.TextColored(Neon.Dim, "DesMeter requires IINACT to read combat data.");
+            if (!string.IsNullOrEmpty(IinactInstaller.Status))
+                ImGui.TextColored(IinactInstaller.Failed ? Neon.Red : Neon.Green, IinactInstaller.Status);
+            ImGui.Spacing();
+
+            if (Chrome.NeonButton(IinactInstaller.Busy ? "Installing IINACT...##dm_banner_inst" : "Install IINACT##dm_banner_inst",
+                                  Neon.Green, primary: true, disabled: IinactInstaller.Busy))
+                IinactInstaller.StartInstall();
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
+
+            ImGui.SameLine(0f, 8f * s);
+            var copied = DateTime.UtcNow < this.copiedRepoUntil;
+            if (Chrome.NeonButton(copied ? "Copied Repo URL##dm_banner_copy" : "Copy Repo URL##dm_banner_copy",
+                                  copied ? Neon.Green : Neon.Dim, primary: false))
+            {
+                ImGui.SetClipboardText(IinactLink.RepoUrl);
+                this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
+            }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(IinactLink.RepoUrl);
         }
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(IinactLink.RepoUrl);
+        else
+        {
+            ImGui.TextColored(Neon.Dim, "Close the meter with X to keep it out of the way; auto-reopen on combat start stays paused until IINACT connects.");
+        }
         Chrome.EndCard(highlighted: true);
     }
 

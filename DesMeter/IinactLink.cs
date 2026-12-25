@@ -88,7 +88,8 @@ internal sealed class IinactLink : IDisposable
 
     internal volatile Snapshot? Current;
 
-    internal bool Stalled { get; private set; }
+    internal bool Stalled { get; set; }
+    internal bool IinactInstalled { get; private set; }
 
     internal volatile float Cadence = 1f;
 
@@ -170,7 +171,11 @@ internal sealed class IinactLink : IDisposable
         catch (Exception ex)
         {
 
-            this.Trouble = "IINACT is not running.";
+            this.IinactInstalled = Plugin.PluginInterface.InstalledPlugins
+                .Any(p => p.InternalName.Equals("IINACT", StringComparison.OrdinalIgnoreCase));
+            this.Trouble = this.IinactInstalled
+                ? "IINACT is installed but not loaded (waiting for patch update or disabled)."
+                : "IINACT is not installed.";
             Plugin.Log.Debug($"IINACT not reachable yet: {ex.Message}");
         }
     }
