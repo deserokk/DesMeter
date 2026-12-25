@@ -198,8 +198,6 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         this.recorder.Tick(inCombat, PvpMatch);
-        this.ScanEnemies(inCombat);
-        this.link.Watch(inCombat, this.lastEnemyHit);
         this.NoteTarget();
     }
 

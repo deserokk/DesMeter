@@ -226,8 +226,6 @@ internal sealed class MeterWindow : Window
             return;
         }
 
-        if (this.link.Stalled) this.DrawStalled();
-
         this.DrawMeter(this.ActiveSnapshot());
     }
 
@@ -288,20 +286,34 @@ internal sealed class MeterWindow : Window
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + avail);
         ImGui.TextColored(new Vector4(1f, 0.78f, 0.28f, 0.95f), this.link.Trouble ?? "Connecting to IINACT...");
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
-        ImGui.TextColored(Dim, "DesMeter requires IINACT. Add its repo in Dalamud Settings -> Experimental.");
+        ImGui.TextColored(Dim, "DesMeter requires IINACT to read combat data.");
+        if (!string.IsNullOrEmpty(IinactInstaller.Status))
+        {
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+            ImGui.TextColored(IinactInstaller.Failed ? new Vector4(1f, 0.45f, 0.40f, 1f) : new Vector4(0.45f, 0.90f, 0.60f, 1f),
+                              IinactInstaller.Status);
+        }
         ImGui.PopTextWrapPos();
 
         ImGui.Dummy(new Vector2(0f, 4f));
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + pad);
+        ImGui.BeginDisabled(IinactInstaller.Busy);
+        if (ImGui.SmallButton(IinactInstaller.Busy ? "Installing IINACT..." : "Install IINACT"))
+            IinactInstaller.StartInstall();
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
+
+        ImGui.SameLine(0f, 6f);
         var copied = DateTime.UtcNow < this.copiedRepoUntil;
-        if (ImGui.SmallButton(copied ? "Copied IINACT repo URL" : "Copy IINACT repo URL"))
+        if (ImGui.SmallButton(copied ? "Copied URL" : "Copy Repo URL"))
         {
             ImGui.SetClipboardText(IinactLink.RepoUrl);
             this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"{IinactLink.RepoUrl}\nPaste into Custom Plugin Repositories in Dalamud Settings.");
+            ImGui.SetTooltip($"{IinactLink.RepoUrl}\nManual fallback: paste into Custom Plugin Repositories in Dalamud Settings.");
     }
 
     internal void ResetView()

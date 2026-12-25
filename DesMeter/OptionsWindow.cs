@@ -232,12 +232,21 @@ internal sealed class OptionsWindow : Window
         ImGui.SetCursorScreenPos(new Vector2(dotPos.X + 14f * s, dotPos.Y));
         ImGui.TextColored(Neon.Amber, this.link.Trouble ?? "IINACT is not running.");
 
-        ImGui.TextColored(Neon.Dim, "DesMeter requires IINACT. Add its repository in Dalamud Settings -> Experimental -> Custom Plugin Repositories.");
+        ImGui.TextColored(Neon.Dim, "DesMeter requires IINACT to read combat data.");
+        if (!string.IsNullOrEmpty(IinactInstaller.Status))
+            ImGui.TextColored(IinactInstaller.Failed ? Neon.Red : Neon.Green, IinactInstaller.Status);
         ImGui.Spacing();
 
+        if (Chrome.NeonButton(IinactInstaller.Busy ? "Installing IINACT...##dm_banner_inst" : "Install IINACT##dm_banner_inst",
+                              Neon.Green, primary: true, disabled: IinactInstaller.Busy))
+            IinactInstaller.StartInstall();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Adds the IINACT custom repository and installs IINACT automatically.");
+
+        ImGui.SameLine(0f, 8f * s);
         var copied = DateTime.UtcNow < this.copiedRepoUntil;
-        if (Chrome.NeonButton(copied ? "Copied Repo URL##dm_banner_copy" : "Copy IINACT Repo URL##dm_banner_copy",
-                              copied ? Neon.Green : Neon.Amber, primary: true))
+        if (Chrome.NeonButton(copied ? "Copied Repo URL##dm_banner_copy" : "Copy Repo URL##dm_banner_copy",
+                              copied ? Neon.Green : Neon.Dim, primary: false))
         {
             ImGui.SetClipboardText(IinactLink.RepoUrl);
             this.copiedRepoUntil = DateTime.UtcNow.AddSeconds(2.5);
