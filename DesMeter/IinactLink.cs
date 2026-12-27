@@ -260,7 +260,6 @@ internal sealed class IinactLink : IDisposable
                 if (this.Current is { } prev
                     && (prev.RdpsReady || prev.RdpsQueued)
                     && prev.StartedAt == shown.StartedAt
-                    && prev.DurationSeconds == shown.DurationSeconds
                     && prev.Rows.Count == shown.Rows.Count
                     && Math.Abs(prev.TotalDamage - shown.TotalDamage) < 0.5
                     && string.Equals(prev.Title, shown.Title, StringComparison.Ordinal))
@@ -439,6 +438,9 @@ internal sealed class IinactLink : IDisposable
                 HealedPct = totalHealed > 0 ? r.Healed / totalHealed * 100d : 0d,
             }).ToList();
         }
+
+        if (raidDps <= 0 && totalDamage > 0 && durationSec > 0)
+            raidDps = totalDamage / durationSec;
 
         return new Snapshot
         {
