@@ -29,18 +29,68 @@ internal static class Abilities
         {
             byName = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
 
-            var sheet = Plugin.Data.GetExcelSheet<Lumina.Excel.Sheets.Action>();
+            static bool Usable(uint icon, string text)
+                => icon != 0 && (icon != 405 || text.Equals("Cure", StringComparison.OrdinalIgnoreCase));
 
-            if (sheet is not null)
+            var actions = Plugin.Data.GetExcelSheet<Lumina.Excel.Sheets.Action>();
+            if (actions is not null)
             {
-                foreach (var row in sheet)
+
+                foreach (var row in actions)
+                {
+                    if (!row.IsPlayerAction || row.IsPvP) continue;
+                    var text = row.Name.ExtractText();
+                    if (text.Length == 0 || !Usable(row.Icon, text)) continue;
+                    byName.TryAdd(text, row.Icon);
+                }
+
+                foreach (var row in actions)
+                {
+                    if (!row.IsPlayerAction) continue;
+                    var text = row.Name.ExtractText();
+                    if (text.Length == 0 || !Usable(row.Icon, text)) continue;
+                    byName.TryAdd(text, row.Icon);
+                }
+            }
+
+            var general = Plugin.Data.GetExcelSheet<Lumina.Excel.Sheets.GeneralAction>();
+            if (general is not null)
+            {
+                foreach (var row in general)
                 {
                     if (row.Icon == 0) continue;
-
                     var text = row.Name.ExtractText();
-                    if (text.Length == 0) continue;
+                    if (text.Length > 0) byName.TryAdd(text, (uint)row.Icon);
+                }
 
+                if (general.GetRowOrDefault(1) is { Icon: > 0 } autoRow)
+                {
+                    var autoIcon = (uint)autoRow.Icon;
+                    byName["Auto Attack"] = autoIcon;
+                    byName["Auto-attack"] = autoIcon;
+                    byName["Attack"] = autoIcon;
+                    byName["Shot"] = autoIcon;
+                }
+            }
+
+            if (actions is not null)
+            {
+                foreach (var row in actions)
+                {
+                    var text = row.Name.ExtractText();
+                    if (text.Length == 0 || !Usable(row.Icon, text)) continue;
                     byName.TryAdd(text, row.Icon);
+                }
+            }
+
+            var statuses = Plugin.Data.GetExcelSheet<Lumina.Excel.Sheets.Status>();
+            if (statuses is not null)
+            {
+                foreach (var row in statuses)
+                {
+                    if (row.Icon == 0) continue;
+                    var text = row.Name.ExtractText();
+                    if (text.Length > 0) byName.TryAdd(text, row.Icon);
                 }
             }
         }
