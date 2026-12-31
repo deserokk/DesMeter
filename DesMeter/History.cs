@@ -351,6 +351,7 @@ internal sealed class History
             this.pvpFinalScoreboard = built;
             this.live = built;
             this.overallCache = null;
+            PersonalBests.RecordPvp(board);
             return built;
         }
     }
@@ -492,6 +493,9 @@ internal sealed class History
         }
         this.liveBossHpPct = -1f;
         this.liveBossKilled = false;
+
+        if (!done.Pvp && done.Killed)
+            PersonalBests.RecordPve(done);
 
         this.segments.Add(done);
         if (this.segments.Count > Keep) this.segments.RemoveAt(0);

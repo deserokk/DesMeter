@@ -36,13 +36,37 @@ internal sealed class AbilityLine
     public double Overheal => this.Raw + this.TickRaw > 0 ? 1 - ((this.Direct + this.TickAmount) / (this.Raw + this.TickRaw)) : 0;
 }
 
+internal readonly record struct RecapEvent(
+    DateTime At,
+    bool IsHeal,
+    string Ability,
+    string Source,
+    long Amount,
+    long HpAfter,
+    long MaxHp,
+    string Mits);
+
+internal sealed record DeathRecap(
+    TimeSpan FightOffset,
+    string KillingBlow,
+    string Killer,
+    List<RecapEvent> Events);
+
+internal sealed record TargetSplit(string Target, double Damage, int Hits);
+
 internal sealed class FightAbilities
 {
     public readonly Dictionary<string, List<AbilityLine>> Damage = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Healing = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Taken = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<AbilityLine>> Mitigation = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, List<TargetSplit>> TargetSplits = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, List<DeathRecap>> DeathRecaps = new(StringComparer.Ordinal);
     public Dictionary<string, RdpsSummary> Rdps = new(StringComparer.Ordinal);
+
+    public const int TimelineBinSeconds = 5;
+    public double[] RaidTimeline = Array.Empty<double>();
+    public readonly Dictionary<string, double[]> PlayerTimelines = new(StringComparer.Ordinal);
 
     public Dictionary<string, double> GcdUptime = new(StringComparer.Ordinal);
 
@@ -164,6 +188,8 @@ internal static class LogReader
         public Kind Kind;
         public AbilityLine Line = null!;
         public string Attacker = string.Empty;
+        public string SourceName = string.Empty;
+        public string TargetName = string.Empty;
         public long Amount;
         public long HpBefore;
         public bool Crit;
@@ -357,6 +383,7 @@ internal static class LogReader
         }
 
         var hpNow = new Dictionary<string, long>(StringComparer.Ordinal);
+        var maxHpNow = new Dictionary<string, long>(StringComparer.Ordinal);
 
         var used = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var actionOf = new Dictionary<(string Source, string Status), string>();
@@ -390,6 +417,10 @@ internal static class LogReader
         var playerDeaths = new List<(DateTime At, string Player)>();
         var deadAtEnd = new HashSet<string>(StringComparer.Ordinal);
         DateTime? lastRez = null;
+        var recentRecap = new Dictionary<string, List<RecapEvent>>(StringComparer.Ordinal);
+        var rawRecaps = new Dictionary<string, List<(DateTime At, string Blow, string Killer, List<RecapEvent> Events)>>(StringComparer.Ordinal);
+        var targetTotals = new Dictionary<(string Player, string Target), (double Damage, int Hits)>();
+        var damageEvents = new List<(DateTime At, string Player, long Amount)>();
 
         var allyMits = new Dictionary<string, List<TimedMit>>(StringComparer.Ordinal);
         var enemyMits = new Dictionary<string, List<TimedMit>>(StringComparer.Ordinal);
@@ -606,6 +637,11 @@ internal static class LogReader
                 var onPlayer = fromEnemy && !IsEnemy(target) && players.Contains(f[7]);
                 if (!byPlayer && !onPlayer) continue;
 
+                var tMaxHp = ParseLong(f[25]);
+                if (tMaxHp > 0) maxHpNow[target] = tMaxHp;
+                var sMaxHp = ParseLong(f[35]);
+                if (sMaxHp > 0) maxHpNow[f[2]] = sMaxHp;
+
                 if (byPlayer && f[5] == "Superbolide" && target == f[2])
                 {
                     var hpBefore = hpNow.TryGetValue(target, out var known) ? known : ParseLong(f[24]);
@@ -672,6 +708,8 @@ internal static class LogReader
                         {
                             pend.Kind = Kind.Damage;
                             pend.Line = LineFor(Kind.Damage, source, f[5]);
+                            pend.SourceName = source;
+                            pend.TargetName = f[7];
                             if (source != "Limit Break")
                             {
                                 pend.Attacker = source;
@@ -698,7 +736,16 @@ internal static class LogReader
                                 last = at;
                                 partyEnemyHits.Add(at);
                                 if (pend.Attacker.Length > 0)
+                                {
                                     rdps.RecordHit(pend.Attacker, pend.Amount, pend.Crit, pend.DirectHit, pend.GuaranteedCrit, pend.GuaranteedDh, pend.ExternalBuffs);
+                                    damageEvents.Add((at, pend.Attacker, pend.Amount));
+                                    if (pend.TargetName.Length > 0)
+                                    {
+                                        var tk = (pend.Attacker, pend.TargetName);
+                                        var prevT = targetTotals.GetValueOrDefault(tk);
+                                        targetTotals[tk] = (prevT.Damage + pend.Amount, prevT.Hits + 1);
+                                    }
+                                }
                             }
                             else
                             {
@@ -709,6 +756,9 @@ internal static class LogReader
                         {
                             pend.Kind = Kind.Taken;
                             pend.Line = TakenLine(f[7], f[4], f[5]);
+                            pend.SourceName = f[3];
+                            pend.TargetName = f[7];
+                            pend.HpBefore = ParseLong(f[24]);
                             pend.DamageKind = GetDamageKind(f[4]);
                             pend.ActiveMits = SnapshotMits(target, f[2], at);
                             Hold(target, seq, pend);
@@ -736,6 +786,8 @@ internal static class LogReader
                         {
                             Kind = Kind.Heal,
                             Line = line,
+                            SourceName = source,
+                            TargetName = healed == f[2] ? source : f[7],
                             Amount = healAmount,
                             HpBefore = before,
                             At = at,
@@ -755,6 +807,10 @@ internal static class LogReader
                 if (f.Length < 7) continue;
 
                 var after = ParseLong(f[5]);
+                var hasAfter = f[5].Length > 0;
+                var rawMaxHp = ParseLong(f[6]);
+                if (rawMaxHp > 0) maxHpNow[f[2]] = rawMaxHp;
+                var knownMaxHp = maxHpNow.TryGetValue(f[2], out var cachedMax) ? cachedMax : rawMaxHp;
                 var tookHit = false;
                 List<Pending>? confirmedHits = null;
 
@@ -779,13 +835,37 @@ internal static class LogReader
                         if (hit.Kind == Kind.Heal)
                         {
                             var before = hpNow.TryGetValue(f[2], out var known) ? known : hit.HpBefore;
-                            line.Direct += Math.Clamp(after - before, 0, hit.Amount);
+                            var eff = hasAfter ? Math.Clamp(after - before, 0, hit.Amount)
+                                    : knownMaxHp > 0 ? Math.Clamp(knownMaxHp - before, 0, hit.Amount)
+                                    : hit.Amount;
+                            line.Direct += eff;
+                            var hpAfter = hasAfter ? after : Math.Min(knownMaxHp > 0 ? knownMaxHp : long.MaxValue, before + eff);
+                            if (!hasAfter) hpNow[f[2]] = hpAfter;
+                            if (eff > 0 && !IsEnemy(f[2]) && names.TryGetValue(f[2], out var pRec) && players.Contains(pRec))
+                            {
+                                if (!recentRecap.TryGetValue(pRec, out var evs)) recentRecap[pRec] = evs = new List<RecapEvent>();
+                                evs.Add(new RecapEvent(confirmed, true, line.Name, hit.SourceName, eff, hpAfter, knownMaxHp, string.Empty));
+                                evs.RemoveAll(e => (confirmed - e.At).TotalSeconds > 15.0);
+                            }
                         }
                         else
                         {
                             line.Raw += hit.Amount;
                             line.Direct += hit.Amount;
                             if (hit.Amount > line.MaxHit) line.MaxHit = hit.Amount;
+
+                            if (hit.Kind == Kind.Taken && hit.Amount > 0 && !IsEnemy(f[2]) && names.TryGetValue(f[2], out var pRec) && players.Contains(pRec))
+                            {
+                                var before = hpNow.TryGetValue(f[2], out var known) ? known : hit.HpBefore;
+                                var hpAfter = hasAfter ? after : Math.Max(0, before - hit.Amount);
+                                if (!hasAfter) hpNow[f[2]] = hpAfter;
+                                if (!recentRecap.TryGetValue(pRec, out var evs)) recentRecap[pRec] = evs = new List<RecapEvent>();
+                                var mitNames = hit.ActiveMits is { Count: > 0 }
+                                    ? string.Join(", ", hit.ActiveMits.Select(m => m.Name).Distinct())
+                                    : string.Empty;
+                                evs.Add(new RecapEvent(confirmed, false, line.Name, hit.SourceName, hit.Amount, hpAfter, knownMaxHp, mitNames));
+                                evs.RemoveAll(e => (confirmed - e.At).TotalSeconds > 15.0);
+                            }
                         }
 
                         if (hit.Kind == Kind.Damage)
@@ -794,7 +874,16 @@ internal static class LogReader
                             last = confirmed;
                             partyEnemyHits.Add(hit.At);
                             if (hit.Attacker.Length > 0)
+                            {
                                 rdps.RecordHit(hit.Attacker, hit.Amount, hit.Crit, hit.DirectHit, hit.GuaranteedCrit, hit.GuaranteedDh, hit.ExternalBuffs);
+                                damageEvents.Add((hit.At, hit.Attacker, hit.Amount));
+                                if (hit.TargetName.Length > 0)
+                                {
+                                    var tk = (hit.Attacker, hit.TargetName);
+                                    var prevT = targetTotals.GetValueOrDefault(tk);
+                                    targetTotals[tk] = (prevT.Damage + hit.Amount, prevT.Hits + 1);
+                                }
+                            }
                         }
                     }
                 }
@@ -840,6 +929,12 @@ internal static class LogReader
                     {
                         playerDeaths.Add((died, f[3]));
                         deadAtEnd.Add(f[3]);
+                        var snapEvents = recentRecap.TryGetValue(f[3], out var evs)
+                            ? evs.Where(e => (died - e.At).TotalSeconds <= 15.0).TakeLast(18).ToList()
+                            : new List<RecapEvent>();
+                        var lethal = snapEvents.LastOrDefault(e => !e.IsHeal);
+                        if (!rawRecaps.TryGetValue(f[3], out var rlist)) rawRecaps[f[3]] = rlist = new();
+                        rlist.Add((died, lethal.Ability ?? "Unknown", lethal.Source ?? string.Empty, snapEvents));
                     }
                     continue;
                 }
@@ -871,8 +966,9 @@ internal static class LogReader
             }
             else if (type is "39")
             {
-                var f = raw.Split('|', 6);
-                if (f.Length >= 5) hpNow[f[2]] = ParseLong(f[4]);
+                var f = raw.Split('|', 7);
+                if (f.Length >= 5 && f[4].Length > 0) hpNow[f[2]] = ParseLong(f[4]);
+                if (f.Length >= 6 && ParseLong(f[5]) is > 0 and var m39) maxHpNow[f[2]] = m39;
             }
             else if (type is "26" or "30")
             {
@@ -1083,7 +1179,9 @@ internal static class LogReader
                 var amount = ParseHex(f[6]);
                 var dot = f[4] == "DoT";
 
-                var effective = dot ? amount : Math.Clamp(ParseLong(f[8]) - ParseLong(f[7]), 0, amount);
+                var tickMaxHp = ParseLong(f[8]);
+                if (tickMaxHp > 0) maxHpNow[target] = tickMaxHp;
+                var effective = dot ? amount : Math.Clamp(tickMaxHp - ParseLong(f[7]), 0, amount);
                 hpNow[target] = ParseLong(f[7]) + (dot ? -amount : effective);
 
                 var tickStatusHex = f[5].TrimStart('0');
@@ -1269,10 +1367,46 @@ internal static class LogReader
                 list.Sort((a, b) => b.Amount.CompareTo(a.Amount));
 
         result.Rdps = rdps.Compute(result.Damage);
+        foreach (var ((pName, tName), (tDmg, tHits)) in targetTotals)
+        {
+            if (tDmg <= 0) continue;
+            if (!result.TargetSplits.TryGetValue(pName, out var tlist)) result.TargetSplits[pName] = tlist = new List<TargetSplit>();
+            tlist.Add(new TargetSplit(tName, tDmg, tHits));
+        }
+        foreach (var tlist in result.TargetSplits.Values)
+            tlist.Sort((a, b) => b.Damage.CompareTo(a.Damage));
+
         if (first is { } fStart && result.Seconds > 0)
         {
             result.GcdUptime = ComputeGcdUptime(gcdCasts, partyEnemyHits, fStart, last);
             ClassifyDeaths(result, playerDeaths, deadAtEnd, players.Count, lastRez, fStart, last);
+
+            foreach (var (pName, rlist) in rawRecaps)
+            {
+                var outList = new List<DeathRecap>(rlist.Count);
+                foreach (var (atD, blow, killer, evs) in rlist)
+                    outList.Add(new DeathRecap(atD > fStart ? atD - fStart : TimeSpan.Zero, blow, killer, evs));
+                result.DeathRecaps[pName] = outList;
+            }
+
+            var binSec = FightAbilities.TimelineBinSeconds;
+            var binCount = Math.Clamp((int)Math.Ceiling(result.Seconds / binSec), 1, 360);
+            result.RaidTimeline = new double[binCount];
+            foreach (var (evAt, evPlayer, evAmt) in damageEvents)
+            {
+                var idx = Math.Clamp((int)((evAt - fStart).TotalSeconds / binSec), 0, binCount - 1);
+                result.RaidTimeline[idx] += evAmt;
+                if (!result.PlayerTimelines.TryGetValue(evPlayer, out var pBins))
+                    result.PlayerTimelines[evPlayer] = pBins = new double[binCount];
+                pBins[idx] += evAmt;
+            }
+            for (var i = 0; i < binCount; i++)
+            {
+                var width = i == binCount - 1 ? Math.Max(1.0, result.Seconds - i * binSec) : binSec;
+                result.RaidTimeline[i] /= width;
+                foreach (var pBins in result.PlayerTimelines.Values)
+                    pBins[i] /= width;
+            }
         }
 
         if (recorded.Count > 0 || fight.RecordingFile.Length > 0)
