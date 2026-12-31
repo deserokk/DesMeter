@@ -10,6 +10,8 @@ internal static class LogAnchor
     private static string? folder;
     private static bool looked;
 
+    internal static string? LogFolder() => Folder();
+
     private static string? Folder()
     {
         if (looked) return folder;

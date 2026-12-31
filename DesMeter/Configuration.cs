@@ -75,6 +75,8 @@ internal sealed class Configuration : IPluginConfiguration
 
     public bool ExcludeWipeDeaths;
 
+    public int LogRetentionDays;
+
     public bool CombinePets = true;
 
     internal void Save() => Plugin.PluginInterface.SavePluginConfig(this);

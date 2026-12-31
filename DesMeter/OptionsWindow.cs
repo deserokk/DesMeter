@@ -28,6 +28,21 @@ internal sealed class OptionsWindow : Window
     internal Action? Clear { get; set; }
     internal Action? AddWindow { get; set; }
     internal Action<MeterSettings>? CloseWindow { get; set; }
+    internal Action? OpenHistory { get; set; }
+
+    internal void OpenGeneral()
+    {
+        this.section = Section.General;
+        this.Minimized = false;
+        this.IsOpen = true;
+    }
+
+    private List<LogFileInfo>? cachedLogs;
+    private DateTime logsRefreshedAt = DateTime.MinValue;
+    private int selectedLogIndex;
+    private bool importingLog;
+    private string importStatus = string.Empty;
+    private string pruneStatus = string.Empty;
 
     private enum Section
     {
@@ -541,11 +556,148 @@ internal sealed class OptionsWindow : Window
         Chrome.SectionLabel("Encounters");
         ImGui.Spacing();
 
+        if (Chrome.NeonButton("Open Pull History##dm_open_hist", Neon.Accent, primary: false))
+            this.OpenHistory?.Invoke();
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
+
         var ctrl = ImGui.GetIO().KeyCtrl;
         if (Chrome.NeonButton("Clear Encounters##dm_clear_all", Neon.Red, primary: ctrl, disabled: !ctrl))
             this.Clear?.Invoke();
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Hold Ctrl to clear DesMeter's encounter list. IINACT's network log is never touched.");
+
+        Chrome.EndCard();
+
+        this.DrawCombatLogsCard();
+    }
+
+    private void DrawCombatLogsCard()
+    {
+        var s = Chrome.Scale;
+        if (this.cachedLogs is null || (DateTime.UtcNow - this.logsRefreshedAt).TotalSeconds > 10)
+        {
+            this.cachedLogs = LogImporter.ListLogs();
+            this.logsRefreshedAt = DateTime.UtcNow;
+            if (this.selectedLogIndex >= this.cachedLogs.Count)
+                this.selectedLogIndex = Math.Max(0, this.cachedLogs.Count - 1);
+        }
+
+        var logs = this.cachedLogs;
+        var totalMb = 0d;
+        foreach (var l in logs) totalMb += l.SizeBytes / (1024.0 * 1024.0);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Combat Logs");
+        ImGui.SameLine(0f, 10f * s);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, logs.Count == 0 ? "No IINACT logs found" : $"{logs.Count} files  ·  {totalMb:0.1} MB");
+
+        ImGui.Spacing();
+
+        if (logs.Count > 0)
+        {
+            using (Chrome.PushLabelFont())
+                ImGui.TextColored(Neon.Dim, "Import Past Log Into History");
+
+            var chosen = logs[this.selectedLogIndex];
+            var preview = $"{chosen.LastWriteTime:yyyy-MM-dd HH:mm}  ·  {chosen.SizeBytes / (1024.0 * 1024.0):0.1} MB{(chosen.IsActive ? " (Active)" : "")}";
+            ImGui.SetNextItemWidth(MathF.Min(280f * s, Chrome.CardInnerWidth - 130f * s));
+            if (ImGui.BeginCombo("##dm_log_pick", preview))
+            {
+                for (var i = 0; i < logs.Count; i++)
+                {
+                    var l = logs[i];
+                    var label = $"{l.LastWriteTime:yyyy-MM-dd HH:mm}  ·  {l.SizeBytes / (1024.0 * 1024.0):0.1} MB{(l.IsActive ? " (Active)" : "")}##log_{i}";
+                    if (ImGui.Selectable(label, i == this.selectedLogIndex))
+                        this.selectedLogIndex = i;
+                }
+                ImGui.EndCombo();
+            }
+
+            ImGui.SameLine(0f, 8f * s);
+            if (Chrome.NeonButton(this.importingLog ? "Loading...##dm_imp_log" : "Load Fights##dm_imp_log",
+                                  Neon.Accent, primary: true, disabled: this.importingLog))
+            {
+                this.importingLog = true;
+                this.importStatus = "Scanning log...";
+                var path = chosen.FullPath;
+                var me = this.link.LocalName;
+                _ = System.Threading.Tasks.Task.Run(async () =>
+                {
+                    try
+                    {
+                        var found = await LogImporter.ImportAsync(path, me).ConfigureAwait(false);
+                        var added = this.link.History.Import(found);
+                        this.importStatus = found.Count == 0
+                            ? "No combat encounters found in that log."
+                            : added == 0
+                                ? $"All {found.Count} fight(s) already in History."
+                                : $"Loaded {added} fight(s) into History.";
+                    }
+                    catch (Exception ex)
+                    {
+                        this.importStatus = $"Import failed: {ex.Message}";
+                    }
+                    finally
+                    {
+                        this.importingLog = false;
+                    }
+                });
+            }
+
+            if (!string.IsNullOrEmpty(this.importStatus))
+            {
+                using (Chrome.PushLabelFont())
+                    ImGui.TextColored(Neon.Green, this.importStatus);
+            }
+
+            ImGui.Spacing();
+        }
+
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, "Auto-Delete Old Logs (Never touches active log)");
+
+        int[] retChoices = { 0, 14, 30, 60 };
+        string[] retLabels = { "Off", "14 Days", "30 Days", "60 Days" };
+        for (var i = 0; i < retChoices.Length; i++)
+        {
+            if (i > 0) ImGui.SameLine(0f, 6f * s);
+            var active = this.config.LogRetentionDays == retChoices[i];
+            if (Chrome.NeonButton($"{retLabels[i]}##dm_ret_{retChoices[i]}",
+                                  active ? Neon.Accent : Neon.Dim, primary: active))
+            {
+                this.config.LogRetentionDays = retChoices[i];
+                this.dirty = true;
+            }
+        }
+
+        if (this.config.LogRetentionDays > 0)
+        {
+            var cutoff = DateTime.Now.AddDays(-this.config.LogRetentionDays);
+            var eligible = 0;
+            foreach (var l in logs)
+                if (!l.IsActive && l.LastWriteTime <= cutoff) eligible++;
+
+            ImGui.SameLine(0f, 10f * s);
+            var ctrl = ImGui.GetIO().KeyCtrl;
+            var canClean = eligible > 0 && ctrl;
+            if (Chrome.NeonButton($"Clean Now ({eligible})##dm_prune_now", Neon.Red, primary: canClean, disabled: !canClean))
+            {
+                var (del, freed) = LogImporter.PruneOldLogs(this.config.LogRetentionDays);
+                this.pruneStatus = del > 0
+                    ? $"Deleted {del} old log(s), freed {freed / (1024.0 * 1024.0):0.1} MB."
+                    : "No logs older than threshold.";
+                this.cachedLogs = null;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(eligible > 0 ? "Hold Ctrl to delete logs older than the selected age." : "No logs older than the selected age.");
+        }
+
+        if (!string.IsNullOrEmpty(this.pruneStatus))
+        {
+            using (Chrome.PushLabelFont())
+                ImGui.TextColored(Neon.Dim, this.pruneStatus);
+        }
 
         Chrome.EndCard();
     }

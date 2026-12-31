@@ -66,6 +66,12 @@ internal sealed class Snapshot
 
     public PvpScoreboard? Scoreboard;
 
+    public bool Imported;
+
+    public float BossHpPct = -1f;
+
+    public bool Killed;
+
     [Newtonsoft.Json.JsonIgnore]
     internal volatile List<MeterRow>? RdpsRows;
 

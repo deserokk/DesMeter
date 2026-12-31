@@ -59,6 +59,8 @@ internal sealed class MeterWindow : Window
 
     internal Action<Snapshot, string>? OpenBreakdown { get; set; }
 
+    internal Action? OpenHistory { get; set; }
+
     private DateTime armedUntil = DateTime.MinValue;
     private DateTime copiedRepoUntil = DateTime.MinValue;
 
@@ -123,6 +125,13 @@ internal sealed class MeterWindow : Window
         this.RespectCloseHotkey = false;
     }
 
+    internal bool ForceShow;
+
+    internal bool HasVisibleContent
+        => !this.link.Connected
+        || this.panel != Panel.None
+        || this.ActiveSnapshot() is { Rows.Count: > 0 };
+
     public override bool DrawConditions()
         => Plugin.ClientState.IsLoggedIn
         && !Plugin.GameGui.GameUiHidden
@@ -135,10 +144,7 @@ internal sealed class MeterWindow : Window
         && !Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene78]
-        && (!this.Settings.HideWhenEmpty
-            || !this.link.Connected
-            || this.panel != Panel.None
-            || this.ActiveSnapshot() is { Rows.Count: > 0 });
+        && (!this.Settings.HideWhenEmpty || this.ForceShow || this.HasVisibleContent);
 
     private Snapshot? ActiveSnapshot()
     {
@@ -226,7 +232,11 @@ internal sealed class MeterWindow : Window
             return;
         }
 
-        this.DrawMeter(this.ActiveSnapshot());
+        var active = this.ActiveSnapshot();
+        if (this.ForceShow && active is { Rows.Count: > 0 })
+            this.ForceShow = false;
+
+        this.DrawMeter(active);
     }
 
     private void DrawStalled()
@@ -653,7 +663,7 @@ internal sealed class MeterWindow : Window
 
         if (this.panel == Panel.Displays)
         {
-            this.DrawHeader("Showing", "right-click to go back", atBottom: false);
+            this.DrawHeader("Display", "right-click to close", atBottom: false);
 
             var shown = this.PanelWindow(Displays.Length, rowHeight, out var from);
 
@@ -664,12 +674,12 @@ internal sealed class MeterWindow : Window
         }
 
         var segments = this.link.History.Recent();
-        this.DrawHeader("Tonight", segments.Count == 1 ? "1 encounter" : $"{segments.Count} encounters",
+        this.DrawHeader("Segments", segments.Count == 1 ? "1 segment" : $"{segments.Count} segments",
                         atBottom: false);
 
         var counted = this.link.History.OverallCount;
 
-        var total = segments.Count + 2;
+        var total = segments.Count + 3;
         var visible = this.PanelWindow(total, rowHeight, out var first);
 
         var biggest = segments.Count > 0 ? segments.Max(s => s.TotalDamage) : 0;
@@ -695,7 +705,19 @@ internal sealed class MeterWindow : Window
                 continue;
             }
 
-            var segment = segments[i - 2];
+            if (i == 2)
+            {
+                if (this.Block("Pull History & Past Logs...", "open", 1f, false,
+                               2, avail.X, rowHeight))
+                {
+                    this.panel = Panel.None;
+                    this.OpenHistory?.Invoke();
+                }
+
+                continue;
+            }
+
+            var segment = segments[i - 3];
             var fraction = biggest > 0 ? (float)(segment.TotalDamage / biggest) : 0f;
             var label = $"{segment.CapturedAt:HH:mm}  {segment.Title}";
             var value = $"{segment.Duration}  {Format.Short(segment.RaidDps)}";
@@ -824,7 +846,7 @@ internal sealed class MeterWindow : Window
         var foldAt = closeAt with { X = closeAt.X - cog - 4f };
         var cogAt = foldAt with { X = foldAt.X - cog - 4f };
 
-        var textWidth = avail - (cog * 6f) - 24f - (TextInset * 2f) - CaptionGap;
+        var textWidth = avail - (cog * 7f) - 28f - (TextInset * 2f) - CaptionGap;
 
         var rightWidth = ImGui.CalcTextSize(right).X * CaptionScale;
 
@@ -835,14 +857,15 @@ internal sealed class MeterWindow : Window
                Fit(left, textWidth - rightWidth - CaptionGap));
 
         if (IconButton("##close", closeAt, cog, FontAwesomeIcon.Times,
-                       "Hide window (/desmeter to reopen)", Dim with { W = 0.55f }))
+                       "Close (/desmeter to reopen)", Dim with { W = 0.55f }))
         {
             this.IsOpen = false;
             this.Settings.Visible = false;
+            this.ForceShow = false;
             this.config.Save();
         }
 
-        if (IconButton("##cog", cogAt, cog, FontAwesomeIcon.Cog, "Options", Dim with { W = 0.55f }))
+        if (IconButton("##cog", cogAt, cog, FontAwesomeIcon.Cog, "Settings", Dim with { W = 0.55f }))
         {
 
             this.options.Target = this.Settings;
@@ -853,24 +876,29 @@ internal sealed class MeterWindow : Window
 
         if (IconButton("##fold", foldAt, cog,
                        folded ? FontAwesomeIcon.WindowRestore : FontAwesomeIcon.WindowMinimize,
-                       folded ? "Unfold" : "Fold down to the header", Dim with { W = 0.55f }))
+                       folded ? "Expand" : "Collapse", Dim with { W = 0.55f }))
             this.ToggleFold();
 
         var armed = DateTime.UtcNow < this.armedUntil;
         var eraseAt = cogAt with { X = cogAt.X - cog - 4f };
         var eraseIdle = armed ? new Vector4(0.90f, 0.35f, 0.30f, 1f) : Dim with { W = 0.55f };
-        var eraseTip = armed ? "Click again to clear tonight" : "Clear tonight's encounters";
+        var eraseTip = armed ? "Click again to reset" : "Reset";
 
-        var segmentsAt = eraseAt with { X = eraseAt.X - cog - 4f };
+        var historyAt = eraseAt with { X = eraseAt.X - cog - 4f };
+        var segmentsAt = historyAt with { X = historyAt.X - cog - 4f };
         var displaysAt = segmentsAt with { X = segmentsAt.X - cog - 4f };
 
         if (IconButton("##displays", displaysAt, cog, FontAwesomeIcon.ChartBar,
-                       "What to show", Dim with { W = 0.55f }))
+                       "Display", Dim with { W = 0.55f }))
             this.OpenPanel(Panel.Displays);
 
         if (IconButton("##segments", segmentsAt, cog, FontAwesomeIcon.LayerGroup,
-                       "Tonight's encounters", Dim with { W = 0.55f }))
+                       "Segments", Dim with { W = 0.55f }))
             this.OpenPanel(Panel.Segments);
+
+        if (IconButton("##history", historyAt, cog, FontAwesomeIcon.History,
+                       "History", Dim with { W = 0.55f }))
+            this.OpenHistory?.Invoke();
 
         if (IconButton("##clear", eraseAt, cog, FontAwesomeIcon.Eraser, eraseTip, eraseIdle))
         {

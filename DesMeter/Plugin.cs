@@ -38,6 +38,7 @@ public sealed class Plugin : IDalamudPlugin
     private const string CommandName = "/desmeter";
 
     private DateTime nextNameCheck = DateTime.MinValue;
+    private DateTime nextBossHpCheck = DateTime.MinValue;
     private DateTime nextHeartbeat = DateTime.MinValue;
     private string lastLogPath = string.Empty;
     private long lastLogOffset;
@@ -110,7 +111,14 @@ public sealed class Plugin : IDalamudPlugin
         this.config.Migrate();
 
         this.options = new OptionsWindow(this.config, this.link, this.meters);
-        this.breakdown = new BreakdownWindow(this.config, () => this.link.LocalName);
+        this.breakdown = new BreakdownWindow(this.config, this.link.History, () => this.link.LocalName);
+        this.options.OpenHistory = this.breakdown.ShowHistory;
+        this.breakdown.OpenLogImport = this.options.OpenGeneral;
+        if (this.config.LogRetentionDays > 0)
+        {
+            var days = this.config.LogRetentionDays;
+            _ = System.Threading.Tasks.Task.Run(() => LogImporter.PruneOldLogs(days));
+        }
         this.pvpScoreboard = new PvpScoreboardWatcher(() => this.link.LocalName, board =>
         {
             var snap = this.link.History.ApplyPvpScoreboard(board);
@@ -129,7 +137,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Commands.AddHandler(CommandName, new CommandInfo(this.OnCommand)
         {
-            HelpMessage = "Show or hide the meter.",
+            HelpMessage = "Show or hide the meter. Subcommands: history, settings.",
         });
 
         PluginInterface.UiBuilder.Draw += this.DrawAll;
@@ -202,7 +210,44 @@ public sealed class Plugin : IDalamudPlugin
 
         this.recorder.Tick(inCombat, PvpMatch);
         this.CheckIinactHeartbeat(inCombat);
+        this.TrackBossHp(inCombat);
         this.NoteTarget();
+    }
+
+    private void TrackBossHp(bool inCombat)
+    {
+        if (!inCombat || PvpMatch) return;
+        var now = DateTime.UtcNow;
+        if (now < this.nextBossHpCheck) return;
+        this.nextBossHpCheck = now.AddSeconds(1);
+
+        IBattleNpc? boss = null;
+        uint bestMax = 0;
+        var title = this.link.Current?.Title ?? string.Empty;
+
+        foreach (var obj in Objects)
+        {
+            if (obj is not IBattleNpc npc || npc.MaxHp == 0) continue;
+            if (npc.BattleNpcKind is BattleNpcSubKind.NpcPartyMember or BattleNpcSubKind.Pet) continue;
+            if (!npc.StatusFlags.HasFlag(StatusFlags.Hostile)) continue;
+
+            if (title.Length > 0 && npc.Name.TextValue.Equals(title, StringComparison.OrdinalIgnoreCase))
+            {
+                boss = npc;
+                break;
+            }
+            if (npc.MaxHp > bestMax)
+            {
+                bestMax = npc.MaxHp;
+                boss = npc;
+            }
+        }
+
+        if (boss is not null)
+        {
+            var pct = boss.CurrentHp == 0 ? 0f : Math.Clamp(boss.CurrentHp * 100f / boss.MaxHp, 0.1f, 100f);
+            this.link.History.NoteBossHp(pct, boss.CurrentHp == 0);
+        }
     }
 
     private void NoteTarget()
@@ -324,7 +369,24 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnCommand(string command, string args)
     {
-        if (args.Trim().StartsWith("probe", StringComparison.OrdinalIgnoreCase))
+        var trimmed = args.Trim();
+        if (trimmed.StartsWith("history", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("breakdown", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("logs", StringComparison.OrdinalIgnoreCase))
+        {
+            this.breakdown.ShowHistory();
+            return;
+        }
+
+        if (trimmed.StartsWith("settings", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("config", StringComparison.OrdinalIgnoreCase))
+        {
+            this.options.Minimized = false;
+            this.options.IsOpen = true;
+            return;
+        }
+
+        if (trimmed.StartsWith("probe", StringComparison.OrdinalIgnoreCase))
         {
             this.DumpWho();
             return;
@@ -393,11 +455,13 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Toggle()
     {
-        var anyHidden = this.meters.Exists(m => !m.IsOpen);
+        var anyHidden = this.meters.Exists(m =>
+            !m.IsOpen || (m.Settings.HideWhenEmpty && !m.HasVisibleContent && !m.ForceShow));
         foreach (var m in this.meters)
         {
             m.IsOpen = anyHidden;
             m.Settings.Visible = anyHidden;
+            m.ForceShow = anyHidden;
         }
         this.config.Save();
     }
@@ -407,6 +471,7 @@ public sealed class Plugin : IDalamudPlugin
         var meter = new MeterWindow(this.link, this.config, this.options, settings) { IsOpen = settings.Visible };
 
         meter.OpenBreakdown = this.breakdown.Show;
+        meter.OpenHistory = this.breakdown.ShowHistory;
 
         meter.Clear = this.ClearEverything;
         this.meters.Add(meter);

@@ -14,12 +14,20 @@ namespace DesMeter;
 internal sealed class BreakdownWindow : Window, IDisposable
 {
     private readonly Configuration config;
+    private readonly History history;
     private readonly Func<string> localName;
     private readonly Chrome.WindowScaler scaler = new(new Vector2(760, 500), new Vector2(980, 660), new Vector2(1600, 1100));
 
     private Snapshot? snapshot;
     private string who = string.Empty;
     private bool minimized;
+    private bool showHistory;
+    private int historyFilter;
+    private List<LogFileInfo>? histLogs;
+    private DateTime histLogsAt = DateTime.MinValue;
+    private int histSelectedLog;
+    private bool histImporting;
+    private string histImportStatus = string.Empty;
     private bool restoredGeometry;
     private bool geometryDirty;
 
@@ -44,13 +52,16 @@ internal sealed class BreakdownWindow : Window, IDisposable
     private static float FooterHeight => 32f * Chrome.TextScale;
     private static float PlayerRowHeight => 36f * Chrome.TextScale;
 
-    internal BreakdownWindow(Configuration config, Func<string> localName)
+    internal Action? OpenLogImport { get; set; }
+
+    internal BreakdownWindow(Configuration config, History history, Func<string> localName)
         : base("DesMeter Breakdown###DesMeterBreakdown",
                ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoCollapse
                | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoScrollbar
                | ImGuiWindowFlags.NoScrollWithMouse)
     {
         this.config = config;
+        this.history = history;
         this.localName = localName;
         this.RespectCloseHotkey = true;
     }
@@ -66,10 +77,18 @@ internal sealed class BreakdownWindow : Window, IDisposable
         && !Plugin.Condition[ConditionFlag.WatchingCutscene]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene78];
 
+    internal void ShowHistory()
+    {
+        this.showHistory = true;
+        this.minimized = false;
+        this.IsOpen = true;
+    }
+
     internal void Show(Snapshot from, string player)
     {
         this.snapshot = from;
         this.who = player;
+        this.showHistory = false;
         this.minimized = false;
         this.IsOpen = true;
 
@@ -156,7 +175,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
 
         var draw = ImGui.GetWindowDrawList();
-        var showRail = !(this.snapshot is { Scoreboard: not null } && IsPvp(this.snapshot));
+        var showRail = !this.showHistory && !(this.snapshot is { Scoreboard: not null } && IsPvp(this.snapshot));
         var stroke = MathF.Max(1f, Chrome.Scale);
         var railW = showRail ? RailWidth : 0f;
 
@@ -194,7 +213,14 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var btnBox = Chrome.HeaderButtonBox;
         var closeLocalX = size.X - padR - btnBox;
         var minLocalX = closeLocalX - 4f * Chrome.Scale - btnBox;
+        var histLocalX = minLocalX - 6f * Chrome.Scale - btnBox;
         var btnLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+
+        ImGui.SetCursorPos(new Vector2(histLocalX, btnLocalY));
+        if (Chrome.IconPill("##dm_bd_hist", FontAwesomeIcon.History, btnBox, Neon.Accent, subtle: !this.showHistory))
+            this.showHistory = !this.showHistory;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(this.showHistory ? "Back to encounter breakdown" : "Pull progression & battle history");
 
         ImGui.SetCursorPos(new Vector2(minLocalX, btnLocalY));
         if (Chrome.IconPill("##dm_bd_min", FontAwesomeIcon.ChevronUp, btnBox, Neon.Accent, subtle: true))
@@ -213,8 +239,10 @@ internal sealed class BreakdownWindow : Window, IDisposable
         ImGui.SetCursorPos(new Vector2(rightLocalX + padR, bodyTop));
         if (ImGui.BeginChild("##dm_bd_middle", new Vector2(rightW - padR * 2f, bodyH), false))
         {
-            if (this.snapshot is not { Rows.Count: > 0 } snap)
-                ImGui.TextColored(Neon.Dim, "Double-click a bar on the meter to inspect a player.");
+            if (this.showHistory)
+                this.DrawHistoryView();
+            else if (this.snapshot is not { Rows.Count: > 0 } snap)
+                ImGui.TextColored(Neon.Dim, "Double-click a bar on the meter to inspect a player, or open History above.");
             else
                 this.DrawDetail(snap);
         }
@@ -224,11 +252,13 @@ internal sealed class BreakdownWindow : Window, IDisposable
     }
 
     private string HeaderTitle
-        => this.snapshot is null
-            ? "Breakdown"
-            : this.snapshot.Scoreboard is { } sb && IsPvp(this.snapshot)
-                ? $"{sb.Mode} Scoreboard"
-                : this.who.Length > 0 ? this.Display(this.who) : "Pick a player";
+        => this.showHistory
+            ? "Pull Progression & History"
+            : this.snapshot is null
+                ? "Breakdown"
+                : this.snapshot.Scoreboard is { } sb && IsPvp(this.snapshot)
+                    ? $"{sb.Mode} Scoreboard"
+                    : this.who.Length > 0 ? this.Display(this.who) : "Pick a player";
 
     private void DrawRail(Vector2 pos, float railW, float totalH)
     {
@@ -1877,6 +1907,284 @@ internal sealed class BreakdownWindow : Window, IDisposable
         return parts.Length == 2 && int.TryParse(parts[0], out var m) && int.TryParse(parts[1], out var s)
             ? m * 60 + s
             : 0;
+    }
+
+    private void DrawHistoryView()
+    {
+        var s = Chrome.Scale;
+        var ts = Chrome.TextScale;
+        var dl = ImGui.GetWindowDrawList();
+        var recent = this.history.Recent();
+
+        var totalSec = 0;
+        var pveCount = 0;
+        var pvpCount = 0;
+        var filtered = new List<Snapshot>(recent.Count);
+        foreach (var seg in recent)
+        {
+            var pvp = IsPvp(seg);
+            if (pvp) pvpCount++; else pveCount++;
+            totalSec += seg.DurationSeconds;
+            if (this.historyFilter == 1 && pvp) continue;
+            if (this.historyFilter == 2 && !pvp) continue;
+            filtered.Add(seg);
+        }
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Session Overview");
+        ImGui.SameLine(0f, 14f * s);
+        var span = TimeSpan.FromSeconds(totalSec);
+        var timeStr = span.TotalHours >= 1 ? $"{(int)span.TotalHours}h {span.Minutes:00}m" : $"{(int)span.TotalMinutes}m {span.Seconds:00}s";
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, $"{recent.Count} pull(s)  ·  {pveCount} PvE  ·  {pvpCount} PvP  ·  {timeStr} total combat");
+
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+        this.DrawHistoryFilterPill("All", 0);
+        ImGui.SameLine(0f, 6f * s);
+        this.DrawHistoryFilterPill($"PvE ({pveCount})", 1);
+        ImGui.SameLine(0f, 6f * s);
+        this.DrawHistoryFilterPill($"PvP ({pvpCount})", 2);
+
+        if (this.histLogs is null || (DateTime.UtcNow - this.histLogsAt).TotalSeconds > 10)
+        {
+            this.histLogs = LogImporter.ListLogs();
+            this.histLogsAt = DateTime.UtcNow;
+            if (this.histSelectedLog >= this.histLogs.Count)
+                this.histSelectedLog = Math.Max(0, this.histLogs.Count - 1);
+        }
+
+        if (this.histLogs.Count > 0)
+        {
+            ImGui.SameLine(0f, 18f * s);
+            var chosen = this.histLogs[this.histSelectedLog];
+            var preview = $"{chosen.LastWriteTime:yyyy-MM-dd HH:mm}  ·  {chosen.SizeBytes / (1024.0 * 1024.0):0.1} MB{(chosen.IsActive ? " (Active)" : "")}";
+            ImGui.SetNextItemWidth(250f * s);
+            if (ImGui.BeginCombo("##dm_hist_log_pick", preview))
+            {
+                for (var i = 0; i < this.histLogs.Count; i++)
+                {
+                    var l = this.histLogs[i];
+                    var label = $"{l.LastWriteTime:yyyy-MM-dd HH:mm}  ·  {l.SizeBytes / (1024.0 * 1024.0):0.1} MB{(l.IsActive ? " (Active)" : "")}##hlog_{i}";
+                    if (ImGui.Selectable(label, i == this.histSelectedLog))
+                        this.histSelectedLog = i;
+                }
+                ImGui.EndCombo();
+            }
+
+            ImGui.SameLine(0f, 8f * s);
+            if (Chrome.NeonButton(this.histImporting ? "Loading...##dm_hist_load" : "Load Fights##dm_hist_load",
+                                  Neon.Accent, primary: true, disabled: this.histImporting))
+            {
+                this.histImporting = true;
+                this.histImportStatus = "Scanning log...";
+                var path = chosen.FullPath;
+                var me = this.localName();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var found = await LogImporter.ImportAsync(path, me).ConfigureAwait(false);
+                        var added = this.history.Import(found);
+                        this.histImportStatus = found.Count == 0
+                            ? "No combat encounters found."
+                            : added == 0
+                                ? $"All {found.Count} fight(s) already loaded."
+                                : $"Loaded {added} fight(s).";
+                    }
+                    catch (Exception ex)
+                    {
+                        this.histImportStatus = $"Import failed: {ex.Message}";
+                    }
+                    finally
+                    {
+                        this.histImporting = false;
+                    }
+                });
+            }
+
+            if (!string.IsNullOrEmpty(this.histImportStatus))
+            {
+                ImGui.SameLine(0f, 10f * s);
+                using (Chrome.PushLabelFont())
+                    ImGui.TextColored(Neon.Green, this.histImportStatus);
+            }
+        }
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Pulls");
+        ImGui.SameLine(0f, 12f * s);
+        using (Chrome.PushLabelFont())
+            ImGui.TextColored(Neon.Dim, "Click any encounter to open its full breakdown");
+        ImGui.Dummy(new Vector2(0f, 6f * s));
+
+        if (filtered.Count == 0)
+        {
+            ImGui.TextColored(Neon.Dim, "No encounters match this filter yet. Fight something or import a past log in Settings -> General.");
+            Chrome.EndCard();
+            return;
+        }
+
+        var flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH
+                  | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX
+                  | ImGuiTableFlags.NoSavedSettings;
+
+        if (ImGui.BeginTable("##dm_pull_history", 8, flags, new Vector2(Chrome.CardInnerWidth, 0f)))
+        {
+            ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed, 30f * ts);
+            ImGui.TableSetupColumn("Encounter", ImGuiTableColumnFlags.WidthStretch, 1.8f);
+            ImGui.TableSetupColumn("Result", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
+            ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 86f * ts);
+            ImGui.TableSetupColumn("Length", ImGuiTableColumnFlags.WidthFixed, 58f * ts);
+            ImGui.TableSetupColumn("Raid DPS", ImGuiTableColumnFlags.WidthFixed, 86f * ts);
+            ImGui.TableSetupColumn("Total Dmg", ImGuiTableColumnFlags.WidthFixed, 84f * ts);
+            ImGui.TableSetupColumn("Deaths", ImGuiTableColumnFlags.WidthFixed, 56f * ts);
+            ImGui.TableHeadersRow();
+
+            var lineH = ImGui.GetTextLineHeight();
+            var today = DateTime.Today;
+
+            for (var i = 0; i < filtered.Count; i++)
+            {
+                var seg = filtered[i];
+                var pullNum = filtered.Count - i;
+                var isCurrent = ReferenceEquals(seg, this.snapshot);
+                var pvp = IsPvp(seg);
+
+                var deaths = 0;
+                foreach (var r in seg.Rows)
+                    if (!IinactLink.IsNpc(r)) deaths += r.Deaths;
+
+                ImGui.TableNextRow();
+                if (isCurrent)
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, Neon.U(Neon.Accent with { W = 0.14f }));
+
+                ImGui.TableSetColumnIndex(0);
+                ImGui.TextColored(Neon.Dim, $"{pullNum}");
+
+                ImGui.TableSetColumnIndex(1);
+                var cellPos = ImGui.GetCursorScreenPos();
+                var cellW = ImGui.GetContentRegionAvail().X;
+                var title = string.IsNullOrEmpty(seg.Title) ? "Encounter" : seg.Title;
+
+                var badgeText = pvp ? "PVP" : seg.Imported ? "LOG" : null;
+                var badgeCol = pvp ? Neon.Amber : Neon.Accent;
+                var cursorX = cellPos.X;
+                if (badgeText is not null)
+                {
+                    using (Chrome.PushLabelFont())
+                    {
+                        var bSz = ImGui.CalcTextSize(badgeText);
+                        var bW = bSz.X + 8f * s;
+                        var bH = bSz.Y + 2f * s;
+                        var bY = cellPos.Y + (lineH - bH) * 0.5f;
+                        dl.AddRectFilled(new Vector2(cursorX, bY), new Vector2(cursorX + bW, bY + bH),
+                                         Neon.U(badgeCol with { W = 0.18f }), 4f * s);
+                        Chrome.TextAt(new Vector2(cursorX + 4f * s, bY + 1f * s), badgeText, badgeCol);
+                        cursorX += bW + 6f * s;
+                    }
+                }
+
+                var titleFit = Chrome.Fit(title, MathF.Max(60f, cellW - (cursorX - cellPos.X) - 90f * ts));
+                Chrome.TextAt(new Vector2(cursorX, cellPos.Y), titleFit, isCurrent ? Neon.Accent : Neon.Body);
+
+                if (!string.IsNullOrEmpty(seg.Zone))
+                {
+                    var titleW = ImGui.CalcTextSize(titleFit).X;
+                    using (Chrome.PushLabelFont())
+                    {
+                        var zoneAvail = cellPos.X + cellW - (cursorX + titleW + 8f * s);
+                        if (zoneAvail > 36f * ts)
+                        {
+                            var zText = Chrome.Fit(seg.Zone, zoneAvail);
+                            Chrome.TextAt(new Vector2(cursorX + titleW + 8f * s, cellPos.Y + (lineH - ImGui.GetTextLineHeight()) * 0.5f),
+                                          zText, Neon.Dim);
+                        }
+                    }
+                }
+
+                if (ImGui.InvisibleButton($"##hist_row_{i}", new Vector2(MathF.Max(20f, cellW), lineH)))
+                {
+                    var pick = seg.Rows.Find(r => r.IsSelf)?.Name
+                            ?? seg.Rows.Find(r => !IinactLink.IsNpc(r))?.Name
+                            ?? string.Empty;
+                    this.Show(seg, pick);
+                }
+
+                ImGui.TableSetColumnIndex(2);
+                if (pvp)
+                {
+                    RightAligned("-");
+                }
+                else if (seg.Killed)
+                {
+                    var kText = "Kill";
+                    var kW = ImGui.CalcTextSize(kText).X;
+                    ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, ImGui.GetContentRegionAvail().X - kW));
+                    ImGui.TextColored(Neon.Green, kText);
+                }
+                else if (seg.BossHpPct >= 0f)
+                {
+                    var wText = $"{seg.BossHpPct:0.0}%";
+                    var wW = ImGui.CalcTextSize(wText).X;
+                    ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, ImGui.GetContentRegionAvail().X - wW));
+                    ImGui.TextColored(seg.BossHpPct <= 15f ? Neon.Amber : Neon.Red, wText);
+                }
+                else
+                {
+                    RightAligned("-");
+                }
+
+                ImGui.TableSetColumnIndex(3);
+                var timeLabel = seg.StartedAt.Date == today
+                    ? seg.StartedAt.ToString("HH:mm")
+                    : seg.StartedAt.ToString("MM/dd HH:mm");
+                RightAligned(timeLabel);
+
+                ImGui.TableSetColumnIndex(4);
+                RightAligned(seg.Duration);
+
+                ImGui.TableSetColumnIndex(5);
+                RightAligned(Format.Short(seg.RaidDps));
+
+                ImGui.TableSetColumnIndex(6);
+                RightAligned(Format.Short(seg.TotalDamage));
+
+                ImGui.TableSetColumnIndex(7);
+                var dText = deaths.ToString();
+                var dW = ImGui.CalcTextSize(dText).X;
+                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, ImGui.GetContentRegionAvail().X - dW));
+                ImGui.TextColored(deaths == 0 ? Neon.Green : Neon.Red, dText);
+            }
+
+            ImGui.EndTable();
+        }
+
+        Chrome.EndCard();
+    }
+
+    private void DrawHistoryFilterPill(string label, int value)
+    {
+        var s = Chrome.Scale;
+        var active = this.historyFilter == value;
+        using (Chrome.PushLabelFont())
+        {
+            var textSize = ImGui.CalcTextSize(label);
+            var pillSize = new Vector2(textSize.X + 16f * s, textSize.Y + 6f * s);
+            var pos = ImGui.GetCursorScreenPos();
+            var dl = ImGui.GetWindowDrawList();
+
+            var clicked = ImGui.InvisibleButton($"##hist_flt_{value}", pillSize);
+            var hovered = ImGui.IsItemHovered();
+
+            var bg = active ? Neon.Accent with { W = 0.22f } : hovered ? Neon.WellHover : Neon.Well;
+            var border = active ? Neon.Accent with { W = 0.80f } : Neon.Edge;
+            dl.AddRectFilled(pos, pos + pillSize, Neon.U(bg), 6f * s);
+            dl.AddRect(pos, pos + pillSize, Neon.U(border), 6f * s, ImDrawFlags.None, MathF.Max(1f, s));
+            Chrome.TextAt(pos + new Vector2(8f * s, 3f * s), label, active ? Neon.Accent : hovered ? Neon.Body : Neon.Dim);
+
+            if (clicked) this.historyFilter = value;
+        }
     }
 
     public void Dispose()

@@ -24,6 +24,23 @@ internal sealed class History
     private int overallFrom;
 
     private Snapshot? live;
+    private float liveBossHpPct = -1f;
+    private bool liveBossKilled;
+
+    internal void NoteBossHp(float hpPct, bool dead)
+    {
+        lock (this.gate)
+        {
+            if (dead)
+            {
+                this.liveBossKilled = true;
+                this.liveBossHpPct = 0f;
+                return;
+            }
+            if (hpPct >= 0f && (this.liveBossHpPct < 0f || hpPct < this.liveBossHpPct))
+                this.liveBossHpPct = hpPct;
+        }
+    }
 
     private Snapshot? overallCache;
     private Snapshot? overallFrom_;
@@ -49,9 +66,6 @@ internal sealed class History
             if (!resuming)
             {
                 File.WriteAllText(this.file, string.Empty);
-
-                var recordings = Path.Combine(dir, "recordings");
-                if (Directory.Exists(recordings)) Directory.Delete(recordings, recursive: true);
 
                 Plugin.Log.Information("New session, history cleared.");
                 return;
@@ -471,6 +485,14 @@ internal sealed class History
 
         if (this.AlreadyFiled(done)) return;
 
+        if (!done.Pvp && !done.Imported && done.BossHpPct < 0f && this.liveBossHpPct >= 0f)
+        {
+            done.Killed = this.liveBossKilled || this.liveBossHpPct <= 0f;
+            done.BossHpPct = done.Killed ? 0f : this.liveBossHpPct;
+        }
+        this.liveBossHpPct = -1f;
+        this.liveBossKilled = false;
+
         this.segments.Add(done);
         if (this.segments.Count > Keep) this.segments.RemoveAt(0);
 
@@ -513,6 +535,8 @@ internal sealed class History
         {
             if (this.live is { } last) this.Archive(last);
             this.live = null;
+            this.liveBossHpPct = -1f;
+            this.liveBossKilled = false;
             this.overallFrom = this.segments.Count;
             this.overallCache = null;
 
@@ -615,6 +639,8 @@ internal sealed class History
         {
             this.segments.Clear();
             this.live = null;
+            this.liveBossHpPct = -1f;
+            this.liveBossKilled = false;
             this.lastRaw = null;
             this.seen.Clear();
             this.overallFrom = 0;
@@ -651,6 +677,32 @@ internal sealed class History
     internal List<Snapshot> Recent()
     {
         lock (this.gate) return Enumerable.Reverse(this.segments).ToList();
+    }
+
+    internal int Import(IEnumerable<Snapshot> imported)
+    {
+        var added = 0;
+        lock (this.gate)
+        {
+            foreach (var s in imported)
+            {
+                var dup = this.segments.Exists(existing =>
+                    Math.Abs((existing.StartedAt - s.StartedAt).TotalSeconds) < 10
+                    && Math.Abs(existing.DurationSeconds - s.DurationSeconds) <= 5
+                    && string.Equals(existing.Title, s.Title, StringComparison.OrdinalIgnoreCase));
+                if (dup) continue;
+
+                this.segments.Add(s);
+                added++;
+            }
+
+            if (added > 0)
+            {
+                this.segments.Sort((a, b) => a.StartedAt.CompareTo(b.StartedAt));
+                while (this.segments.Count > Keep) this.segments.RemoveAt(0);
+            }
+        }
+        return added;
     }
 
     internal void Flush()
