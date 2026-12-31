@@ -25,6 +25,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
     private bool showCompare;
     private bool damageByTarget;
     private bool showDeathRecap;
+    private bool showMistakes;
     private Snapshot? compareSnapB;
     private string compareWhoB = string.Empty;
     private Task<FightAbilities>? compareAbilitiesB;
@@ -414,6 +415,40 @@ internal sealed class BreakdownWindow : Window, IDisposable
             }
         }
 
+        var railDisp = this.Display(row.Name);
+        var railMistakes = this.abilities is { IsCompletedSuccessfully: true } rt && rt.Result.Problem is null
+                        && rt.Result.Mistakes.TryGetValue(railDisp, out var rml)
+                        ? rml
+                        : null;
+        if (railMistakes is { Count: > 0 })
+        {
+            var hasDd = false;
+            foreach (var m in railMistakes) if (m.Kind == "Damage Down") { hasDd = true; break; }
+            var mCol = hasDd ? Neon.Red : Neon.Amber;
+            using (Chrome.PushLabelFont())
+            {
+                var labelH = ImGui.GetTextLineHeight();
+                var iconSize = labelH * 0.92f;
+                string warnGlyph;
+                ImFontPtr iconFont;
+                float glyphW;
+                using (Plugin.PluginInterface.UiBuilder.IconFontHandle.Push())
+                {
+                    iconFont = ImGui.GetFont();
+                    warnGlyph = FontAwesomeIcon.ExclamationTriangle.ToIconString();
+                    glyphW = ImGui.CalcTextSize(warnGlyph).X * (iconSize / MathF.Max(1f, ImGui.GetFontSize()));
+                }
+                var countStr = railMistakes.Count > 1 ? railMistakes.Count.ToString() : string.Empty;
+                var countW = countStr.Length > 0 ? ImGui.CalcTextSize(countStr).X + 2f * ts : 0f;
+                var badgeW = glyphW + countW + 8f * ts;
+                var bx = origin.X + width - shareWidth - badgeW - 2f * ts;
+                draw.AddText(iconFont, iconSize, new Vector2(bx, origin.Y + (rowH - iconSize) * 0.5f), Neon.U(mCol), warnGlyph);
+                if (countStr.Length > 0)
+                    Chrome.TextAt(new Vector2(bx + glyphW + 2f * ts, origin.Y + (rowH - labelH) * 0.5f), countStr, mCol);
+                shareWidth += badgeW;
+            }
+        }
+
         var nameX = origin.X + 36f * ts;
         var shownName = DiscordExport.DisplayName(row.Name, row.Job, row.IsSelf, this.localName(), this.config.AnonymizeNames);
         var label = Chrome.Fit(shownName, MathF.Max(20f, origin.X + width - shareWidth - nameX - 6f * ts));
@@ -534,20 +569,26 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var hasRecaps = readyFight is not null
                      && readyFight.DeathRecaps.TryGetValue(dispName, out var recList)
                      && recList.Count > 0;
+        var hasMistakes = readyFight is not null
+                       && readyFight.Mistakes.TryGetValue(dispName, out var misList)
+                       && misList.Count > 0;
         var hasTargets = readyFight is not null
                       && readyFight.TargetSplits.TryGetValue(dispName, out var tgtList)
                       && tgtList.Count > 1;
 
         var cardLabel = this.showDeathRecap && hasRecaps
             ? "Death Recap"
-            : this.view == View.Rdps
-                ? "Party rDPS"
-                : this.view == View.Damage && this.damageByTarget
-                    ? "Damage by Target"
-                    : Pies[(int)this.view].Label;
+            : this.showMistakes && hasMistakes
+                ? "Damage Down & Vuln Recap"
+                : this.view == View.Rdps
+                    ? "Party rDPS"
+                    : this.view == View.Damage && this.damageByTarget
+                        ? "Damage by Target"
+                        : Pies[(int)this.view].Label;
         Chrome.SectionLabel(cardLabel);
 
-        if (this.view == View.Rdps && !this.showDeathRecap)
+        var onSpecialTab = (this.showDeathRecap && hasRecaps) || (this.showMistakes && hasMistakes);
+        if (this.view == View.Rdps && !onSpecialTab)
         {
             ImGui.SameLine(0f, 10f * Chrome.Scale);
             using (Chrome.PushLabelFont())
@@ -556,16 +597,18 @@ internal sealed class BreakdownWindow : Window, IDisposable
         else if (this.view == View.Damage && hasTargets)
         {
             ImGui.SameLine(0f, 14f * Chrome.Scale);
-            if (Chrome.NeonButton("By Ability##dm_by_ab", !this.damageByTarget && !this.showDeathRecap ? Neon.Accent : Neon.Dim, primary: !this.damageByTarget && !this.showDeathRecap))
+            if (Chrome.NeonButton("By Ability##dm_by_ab", !this.damageByTarget && !onSpecialTab ? Neon.Accent : Neon.Dim, primary: !this.damageByTarget && !onSpecialTab))
             {
                 this.damageByTarget = false;
                 this.showDeathRecap = false;
+                this.showMistakes = false;
             }
             ImGui.SameLine(0f, 6f * Chrome.Scale);
-            if (Chrome.NeonButton("By Target##dm_by_tgt", this.damageByTarget && !this.showDeathRecap ? Neon.Accent : Neon.Dim, primary: this.damageByTarget && !this.showDeathRecap))
+            if (Chrome.NeonButton("By Target##dm_by_tgt", this.damageByTarget && !onSpecialTab ? Neon.Accent : Neon.Dim, primary: this.damageByTarget && !onSpecialTab))
             {
                 this.damageByTarget = true;
                 this.showDeathRecap = false;
+                this.showMistakes = false;
             }
         }
 
@@ -574,12 +617,31 @@ internal sealed class BreakdownWindow : Window, IDisposable
             ImGui.SameLine(0f, 10f * Chrome.Scale);
             var recCount = readyFight!.DeathRecaps[dispName].Count;
             if (Chrome.NeonButton($"Death Recap ({recCount})##dm_drecap", this.showDeathRecap ? Neon.Red : Neon.Dim, primary: this.showDeathRecap))
+            {
                 this.showDeathRecap = !this.showDeathRecap;
+                if (this.showDeathRecap) this.showMistakes = false;
+            }
+        }
+
+        if (hasMistakes)
+        {
+            ImGui.SameLine(0f, 6f * Chrome.Scale);
+            var misCount = readyFight!.Mistakes[dispName].Count;
+            var hasDd = false;
+            foreach (var m in readyFight.Mistakes[dispName]) if (m.Kind == "Damage Down") { hasDd = true; break; }
+            var btnCol = this.showMistakes ? (hasDd ? Neon.Red : Neon.Amber) : Neon.Dim;
+            if (Chrome.NeonButton($"DD / Vulns ({misCount})##dm_mistakes", btnCol, primary: this.showMistakes))
+            {
+                this.showMistakes = !this.showMistakes;
+                if (this.showMistakes) this.showDeathRecap = false;
+            }
         }
 
         ImGui.Spacing();
         if (this.showDeathRecap && hasRecaps)
             this.DrawDeathRecap(readyFight!.DeathRecaps[dispName]);
+        else if (this.showMistakes && hasMistakes)
+            this.DrawMistakesRecap(readyFight!.Mistakes[dispName]);
         else if (this.view == View.Rdps)
             this.DrawPartyRdps(snap);
         else if (this.view == View.Damage && this.damageByTarget && readyFight is not null)
@@ -672,8 +734,26 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var shownDeaths = this.config.ExcludeWipeDeaths && hasDeathSplit ? deathSplit.Effective : row.Deaths;
         var wipeDeaths = hasDeathSplit ? deathSplit.Wipe : 0;
 
+        List<MistakeEvent>? playerMistakes = null;
+        var ddCount = 0;
+        var vulnCount = 0;
+        if (fight is not null && fight.Mistakes.TryGetValue(dispName, out playerMistakes))
+        {
+            foreach (var m in playerMistakes)
+            {
+                if (m.Kind == "Damage Down") ddCount++;
+                else vulnCount++;
+            }
+        }
+
+        string? mistakeBadge = ddCount > 0 && vulnCount > 0 ? $"{ddCount} DD · {vulnCount} V"
+                             : ddCount > 0 ? $"{ddCount} DD"
+                             : vulnCount > 0 ? $"{vulnCount} Vuln"
+                             : null;
+        Vector4? mistakeBadgeCol = ddCount > 0 ? Neon.Red : vulnCount > 0 ? Neon.Amber : null;
+
         var isHealerLike = row.Hps > row.Dps * 0.35 && row.Healed > 0;
-        var t3TopCol = shownDeaths > 0 ? Neon.Red : isHealerLike ? Neon.Green : Neon.EdgeStrong;
+        var t3TopCol = shownDeaths > 0 ? Neon.Red : ddCount > 0 ? Neon.Red : vulnCount > 0 ? Neon.Amber : isHealerLike ? Neon.Green : Neon.EdgeStrong;
         var t3Label = isHealerLike ? "Healing" : "Survival";
         var t3Val = isHealerLike
             ? $"{Format.Short(row.Hps)} HPS"
@@ -685,19 +765,46 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 ? $"{Format.Short(row.Healed)} heal  ·  {row.OverHealPct:N0}% OH"
                 : $"{Format.Short(row.DamageTaken)} dmg taken";
         DrawHeroTile(dl, t3, tileW, tileH, t3TopCol,
-                     t3Label, t3Val, t3ValCol, t3Sub);
+                     t3Label, t3Val, t3ValCol, t3Sub,
+                     badge: mistakeBadge, badgeCol: mistakeBadgeCol);
 
-        if (fight is { DeathOrder.Count: > 0 } && ImGui.IsMouseHoveringRect(t3, t3 + new Vector2(tileW, tileH)))
+        var hasSurvTip = (fight is { DeathOrder.Count: > 0 }) || (playerMistakes is { Count: > 0 });
+        if (hasSurvTip && ImGui.IsMouseHoveringRect(t3, t3 + new Vector2(tileW, tileH)))
         {
+            ImGui.PushStyleColor(ImGuiCol.PopupBg, new Vector4(0.055f, 0.055f, 0.065f, 0.99f));
+            ImGui.PushStyleColor(ImGuiCol.Border, Neon.EdgeStrong);
             ImGui.BeginTooltip();
-            ImGui.TextUnformatted(fight.IsWipe ? "Death Order (Wipe)" : "Death Order");
-            ImGui.Separator();
-            for (var i = 0; i < fight.DeathOrder.Count; i++)
+            ImGui.PopStyleColor(2);
+
+            if (playerMistakes is { Count: > 0 })
             {
-                var (off, whoDied, isWipeDeath) = fight.DeathOrder[i];
-                var stamp = $"{(int)off.TotalMinutes:00}:{off.Seconds:00}";
-                var line = $"#{i + 1}  {stamp}  {whoDied}{(isWipeDeath ? "  (wipe)" : "")}";
-                ImGui.TextColored(isWipeDeath ? Neon.Dim : Neon.Body, line);
+                ImGui.TextColored(ddCount > 0 ? Neon.Red : Neon.Amber, $"Mistakes ({playerMistakes.Count})");
+                ImGui.Separator();
+                foreach (var m in playerMistakes)
+                {
+                    var stamp = $"{(int)m.FightOffset.TotalMinutes:00}:{m.FightOffset.Seconds:00}";
+                    var stackTag = m.Stacks > 1 ? $" x{m.Stacks}" : string.Empty;
+                    var causeTag = !string.IsNullOrEmpty(m.Ability)
+                        ? $"  <-  {m.Ability}" + (!string.IsNullOrEmpty(m.Source) ? $" ({m.Source})" : string.Empty)
+                        : !string.IsNullOrEmpty(m.Source) ? $" ({m.Source})" : string.Empty;
+                    ImGui.TextColored(m.Kind == "Damage Down" ? Neon.Red : Neon.Amber,
+                                      $"{stamp}  {m.Kind}{stackTag}{causeTag}");
+                }
+                if (fight is { DeathOrder.Count: > 0 })
+                    ImGui.Dummy(new Vector2(0f, 6f * s));
+            }
+
+            if (fight is { DeathOrder.Count: > 0 })
+            {
+                ImGui.TextUnformatted(fight.IsWipe ? "Death Order (Wipe)" : "Death Order");
+                ImGui.Separator();
+                for (var i = 0; i < fight.DeathOrder.Count; i++)
+                {
+                    var (off, whoDied, isWipeDeath) = fight.DeathOrder[i];
+                    var stamp = $"{(int)off.TotalMinutes:00}:{off.Seconds:00}";
+                    var line = $"#{i + 1}  {stamp}  {whoDied}{(isWipeDeath ? "  (wipe)" : "")}";
+                    ImGui.TextColored(isWipeDeath ? Neon.Dim : Neon.Body, line);
+                }
             }
             ImGui.EndTooltip();
         }
@@ -2499,6 +2606,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         this.who = match.Name;
         this.view = View.Damage;
         this.showDeathRecap = true;
+        this.showMistakes = false;
         this.damageByTarget = false;
     }
 
@@ -2775,6 +2883,56 @@ internal sealed class BreakdownWindow : Window, IDisposable
                 ImGui.TableSetColumnIndex(4);
                 RightAligned(Format.Short(item.Damage / seconds));
             }
+            ImGui.EndTable();
+        }
+    }
+
+    private void DrawMistakesRecap(List<MistakeEvent> mistakes)
+    {
+        var s = Chrome.Scale;
+        var ts = Chrome.TextScale;
+        var dl = ImGui.GetWindowDrawList();
+        var lineH = ImGui.GetTextLineHeight();
+
+        var flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH
+                  | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoSavedSettings;
+        if (ImGui.BeginTable("##dm_mistakes_tbl", 4, flags, new Vector2(Chrome.CardInnerWidth, 0f)))
+        {
+            ImGui.TableSetupColumn("Pull Time", ImGuiTableColumnFlags.WidthFixed, 76f * ts);
+            ImGui.TableSetupColumn("Debuff", ImGuiTableColumnFlags.WidthFixed, 150f * ts);
+            ImGui.TableSetupColumn("Caused By", ImGuiTableColumnFlags.WidthStretch, 1.4f);
+            ImGui.TableSetupColumn("Source", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+            ImGui.TableHeadersRow();
+
+            foreach (var m in mistakes)
+            {
+                ImGui.TableNextRow();
+
+                ImGui.TableSetColumnIndex(0);
+                var stamp = $"{(int)m.FightOffset.TotalMinutes:00}:{m.FightOffset.Seconds:00}";
+                ImGui.TextColored(Neon.Dim, stamp);
+
+                ImGui.TableSetColumnIndex(1);
+                var stackTag = m.Stacks > 1 ? $" x{m.Stacks}" : string.Empty;
+                ImGui.TextColored(m.Kind == "Damage Down" ? Neon.Red : Neon.Amber, $"{m.Kind}{stackTag}");
+
+                ImGui.TableSetColumnIndex(2);
+                if (!string.IsNullOrEmpty(m.Ability))
+                {
+                    var p = ImGui.GetCursorScreenPos();
+                    var used = Abilities.Icon(dl, p, lineH, m.Ability);
+                    if (used > 0) ImGui.SetCursorPosX(ImGui.GetCursorPosX() + used + 5f * s);
+                    ImGui.TextUnformatted(m.Ability);
+                }
+                else
+                {
+                    ImGui.TextColored(Neon.Dim, "-");
+                }
+
+                ImGui.TableSetColumnIndex(3);
+                ImGui.TextColored(Neon.Dim, string.IsNullOrEmpty(m.Source) ? "-" : m.Source);
+            }
+
             ImGui.EndTable();
         }
     }

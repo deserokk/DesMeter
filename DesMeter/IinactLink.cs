@@ -32,6 +32,10 @@ internal sealed record MeterRow(
     public double RdpsDamage { get; init; }
 
     public double Rdps { get; init; }
+
+    public int DamageDowns { get; init; }
+
+    public int Vulns { get; init; }
 }
 
 internal sealed class Snapshot

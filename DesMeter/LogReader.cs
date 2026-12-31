@@ -54,6 +54,8 @@ internal sealed record DeathRecap(
 
 internal sealed record TargetSplit(string Target, double Damage, int Hits);
 
+internal readonly record struct MistakeEvent(TimeSpan FightOffset, string Kind, string Ability, string Source, int Stacks);
+
 internal sealed class FightAbilities
 {
     public readonly Dictionary<string, List<AbilityLine>> Damage = new(StringComparer.Ordinal);
@@ -62,6 +64,7 @@ internal sealed class FightAbilities
     public readonly Dictionary<string, List<AbilityLine>> Mitigation = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<TargetSplit>> TargetSplits = new(StringComparer.Ordinal);
     public readonly Dictionary<string, List<DeathRecap>> DeathRecaps = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, List<MistakeEvent>> Mistakes = new(StringComparer.Ordinal);
     public Dictionary<string, RdpsSummary> Rdps = new(StringComparer.Ordinal);
 
     public const int TimelineBinSeconds = 5;
@@ -152,6 +155,17 @@ internal static class LogReader
                 foreach (var r in fight.Rows)
                 {
                     var key = r.Name == "YOU" && localName.Length > 0 ? localName : r.Name;
+                    var dds = 0;
+                    var vulns = 0;
+                    if (abilities.Mistakes.TryGetValue(key, out var mlist))
+                    {
+                        foreach (var m in mlist)
+                        {
+                            if (m.Kind == "Damage Down") dds++;
+                            else vulns++;
+                        }
+                    }
+
                     if (abilities.Rdps.TryGetValue(key, out var summary))
                     {
                         var delta = summary.BuffsGiven - summary.BuffsReceived;
@@ -159,6 +173,8 @@ internal static class LogReader
                         {
                             RdpsDamage = Math.Max(0, r.Damage + delta),
                             Rdps = Math.Max(0, r.Dps + (delta / seconds)),
+                            DamageDowns = dds,
+                            Vulns = vulns,
                         });
                     }
                     else
@@ -167,6 +183,8 @@ internal static class LogReader
                         {
                             RdpsDamage = r.Damage,
                             Rdps = r.Dps,
+                            DamageDowns = dds,
+                            Vulns = vulns,
                         });
                     }
                 }
@@ -419,6 +437,9 @@ internal static class LogReader
         DateTime? lastRez = null;
         var recentRecap = new Dictionary<string, List<RecapEvent>>(StringComparer.Ordinal);
         var rawRecaps = new Dictionary<string, List<(DateTime At, string Blow, string Killer, List<RecapEvent> Events)>>(StringComparer.Ordinal);
+        var rawMistakes = new Dictionary<string, List<(DateTime At, string Kind, string Ability, string Source, int Stacks)>>(StringComparer.Ordinal);
+        var lastEnemyAction = new Dictionary<(string Player, string Source), (DateTime At, string Ability)>();
+        var lastEnemyActionAny = new Dictionary<string, (DateTime At, string Ability, string Source)>(StringComparer.Ordinal);
         var targetTotals = new Dictionary<(string Player, string Target), (double Damage, int Hits)>();
         var damageEvents = new List<(DateTime At, string Player, long Amount)>();
 
@@ -641,6 +662,12 @@ internal static class LogReader
                 if (tMaxHp > 0) maxHpNow[target] = tMaxHp;
                 var sMaxHp = ParseLong(f[35]);
                 if (sMaxHp > 0) maxHpNow[f[2]] = sMaxHp;
+
+                if (onPlayer && f[5].Length > 0 && !f[5].Equals("attack", StringComparison.OrdinalIgnoreCase))
+                {
+                    lastEnemyAction[(f[7], f[3])] = (at, f[5]);
+                    lastEnemyActionAny[f[7]] = (at, f[5], f[3]);
+                }
 
                 if (byPlayer && f[5] == "Superbolide" && target == f[2])
                 {
@@ -991,6 +1018,35 @@ internal static class LogReader
                 {
                     deadAtEnd.Remove(f[8]);
                     lastRez = when;
+                }
+
+                if (type is "26" && players.Contains(f[8]) && status is "Damage Down" or "Vulnerability Up")
+                {
+                    var dur = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var dM) ? dM : 0;
+                    var isMistake = (status == "Damage Down" && dur >= 15.0)
+                                 || (status == "Vulnerability Up" && dur >= 30.0);
+                    if (isMistake)
+                    {
+                        if (!rawMistakes.TryGetValue(f[8], out var mlist))
+                            rawMistakes[f[8]] = mlist = new List<(DateTime, string, string, string, int)>();
+                        var dup = mlist.Count > 0 && mlist[^1].Kind == status && (when - mlist[^1].At).TotalSeconds < 1.0;
+                        if (!dup)
+                        {
+                            var stacks = f.Length > 9 && int.TryParse(f[9], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var st) && st > 0 ? st : 1;
+                            var causeAbility = string.Empty;
+                            var causeSource = source;
+                            if (lastEnemyAction.TryGetValue((f[8], source), out var hitBySrc) && Math.Abs((when - hitBySrc.At).TotalSeconds) <= 2.5)
+                            {
+                                causeAbility = hitBySrc.Ability;
+                            }
+                            else if (lastEnemyActionAny.TryGetValue(f[8], out var hitAny) && Math.Abs((when - hitAny.At).TotalSeconds) <= 2.5)
+                            {
+                                causeAbility = hitAny.Ability;
+                                if (string.IsNullOrEmpty(causeSource)) causeSource = hitAny.Source;
+                            }
+                            mlist.Add((when, status, causeAbility, causeSource, stacks));
+                        }
+                    }
                 }
 
                 if (statusHex.Length > 0)
@@ -1387,6 +1443,14 @@ internal static class LogReader
                 foreach (var (atD, blow, killer, evs) in rlist)
                     outList.Add(new DeathRecap(atD > fStart ? atD - fStart : TimeSpan.Zero, blow, killer, evs));
                 result.DeathRecaps[pName] = outList;
+            }
+
+            foreach (var (pName, mlist) in rawMistakes)
+            {
+                var outList = new List<MistakeEvent>(mlist.Count);
+                foreach (var (atM, kind, ab, src, stacks) in mlist)
+                    outList.Add(new MistakeEvent(atM > fStart ? atM - fStart : TimeSpan.Zero, kind, ab, src, stacks));
+                result.Mistakes[pName] = outList;
             }
 
             var binSec = FightAbilities.TimelineBinSeconds;

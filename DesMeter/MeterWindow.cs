@@ -490,7 +490,7 @@ internal sealed class MeterWindow : Window
         }
 
         var metric = this.Settings.Metric;
-        if (metric == Metric.Rdps && !snap.RdpsReady && !snap.RdpsQueued
+        if (!snap.RdpsReady && !snap.RdpsQueued
             && !Plugin.Condition[ConditionFlag.InCombat] && !snap.Pvp && snap.Title != "Overall")
             LogReader.StampRdpsAsync(snap, this.link.LocalName);
 
@@ -611,7 +611,7 @@ internal sealed class MeterWindow : Window
 
         this.view.Clear();
 
-        var rawSource = metric == Metric.Rdps && snap.RdpsReady && snap.RdpsRows is { } stamped
+        var rawSource = snap.RdpsReady && snap.RdpsRows is { } stamped
             ? stamped
             : snap.Rows;
         var hadNpc = rawSource.Exists(IinactLink.IsNpc);
@@ -1235,12 +1235,12 @@ internal sealed class MeterWindow : Window
         var nameAt = new Vector2(barX + h + 4f, textY);
         Shadow(nameAt, white, left);
 
+        var markX = nameAt.X + ImGui.CalcTextSize(left).X + 7f;
+
         if (row.Deaths > 0)
         {
 
             var deathColour = white;
-            var x = nameAt.X + ImGui.CalcTextSize(left).X + 7f;
-
             var mark = "†";
 
             if (this.config.DeathSkull)
@@ -1249,9 +1249,42 @@ internal sealed class MeterWindow : Window
                     mark = FontAwesomeIcon.Skull.ToIconString();
             }
 
-            x += Big(dl, new Vector2(x, textY), h, deathColour, mark, this.config.DeathSkull) + 3f;
+            markX += Big(dl, new Vector2(markX, textY), h, deathColour, mark, this.config.DeathSkull) + 3f;
 
-            if (row.Deaths > 1) Shadow(new Vector2(x, textY), deathColour, row.Deaths.ToString());
+            if (row.Deaths > 1)
+            {
+                var num = row.Deaths.ToString();
+                Shadow(new Vector2(markX, textY), deathColour, num);
+                markX += ImGui.CalcTextSize(num).X + 6f;
+            }
+            else
+            {
+                markX += 4f;
+            }
+        }
+
+        var mistakes = row.DamageDowns + row.Vulns;
+        if (mistakes > 0)
+        {
+            var warnSize = ImGui.GetFontSize() * 0.92f;
+            string warnGlyph;
+            ImFontPtr iconFont;
+            float warnW;
+            using (Plugin.PluginInterface.UiBuilder.IconFontHandle.Push())
+            {
+                iconFont = ImGui.GetFont();
+                warnGlyph = FontAwesomeIcon.ExclamationTriangle.ToIconString();
+                warnW = ImGui.CalcTextSize(warnGlyph).X * (warnSize / MathF.Max(1f, ImGui.GetFontSize()));
+            }
+
+            var warnColour = row.DamageDowns > 0
+                ? ImGui.GetColorU32(new Vector4(1f, 0.78f, 0.30f, 0.96f))
+                : white;
+            var warnY = p.Y + ((h - warnSize) * 0.5f);
+            dl.AddText(iconFont, warnSize, new Vector2(markX + 1f, warnY + 1f), ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.8f)), warnGlyph);
+            dl.AddText(iconFont, warnSize, new Vector2(markX, warnY), warnColour, warnGlyph);
+            markX += warnW + 3f;
+            if (mistakes > 1) Shadow(new Vector2(markX, textY), warnColour, mistakes.ToString());
         }
         Shadow(new Vector2(p.X + width - rightWidth - 6, textY), white, right);
 
@@ -1283,6 +1316,8 @@ internal sealed class MeterWindow : Window
                     DamageTaken = owner.DamageTaken + pet.DamageTaken,
                     HealsTaken = owner.HealsTaken + pet.HealsTaken,
                     Deaths = owner.Deaths + pet.Deaths,
+                    DamageDowns = owner.DamageDowns + pet.DamageDowns,
+                    Vulns = owner.Vulns + pet.Vulns,
                     Dps = owner.Dps + pet.Dps,
                     Hps = owner.Hps + pet.Hps,
                     DamagePct = owner.DamagePct + pet.DamagePct,
@@ -1421,11 +1456,23 @@ internal sealed class MeterWindow : Window
             ("Taken", Format.Short(row.DamageTaken)),
         };
 
-        (string Label, string Value)[] right =
-        {
-            ("Direct hit", $"{row.DirectHitPct:N1}%"),
-            ("Deaths", row.Deaths.ToString()),
-        };
+        var mistakeSummary = row.DamageDowns > 0 && row.Vulns > 0
+            ? $"{row.DamageDowns} DD / {row.Vulns} V"
+            : row.DamageDowns > 0 ? $"{row.DamageDowns} DD"
+            : row.Vulns > 0 ? $"{row.Vulns} Vuln"
+            : null;
+
+        (string Label, string Value)[] right = mistakeSummary is not null
+            ? new[]
+            {
+                ("Direct hit", $"{row.DirectHitPct:N1}%"),
+                ("Deaths", $"{row.Deaths}  ({mistakeSummary})"),
+            }
+            : new[]
+            {
+                ("Direct hit", $"{row.DirectHitPct:N1}%"),
+                ("Deaths", row.Deaths.ToString()),
+            };
 
         var barTop = nameH + (pad * 1.2f);
 
