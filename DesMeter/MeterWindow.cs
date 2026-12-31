@@ -41,7 +41,7 @@ internal sealed class MeterWindow : Window
 
     private Snapshot? viewOf;
     private Metric viewMetric;
-    private bool viewPets, viewShowLb, viewCountLb, viewTeams, viewRdpsReady;
+    private bool viewPets, viewShowLb, viewCountLb, viewTeams, viewRdpsReady, viewAnon;
     private float viewBrightness;
     private double viewMax, viewDenominator, viewRate;
 
@@ -60,6 +60,10 @@ internal sealed class MeterWindow : Window
     internal Action<Snapshot, string>? OpenBreakdown { get; set; }
 
     internal Action? OpenHistory { get; set; }
+
+    internal Action<MeterWindow, bool, Snapshot?>? SegmentChanged { get; set; }
+
+    private DateTime copiedDiscordUntil = DateTime.MinValue;
 
     private DateTime armedUntil = DateTime.MinValue;
     private DateTime copiedRepoUntil = DateTime.MinValue;
@@ -128,7 +132,8 @@ internal sealed class MeterWindow : Window
     internal bool ForceShow;
 
     internal bool HasVisibleContent
-        => !this.link.Connected
+        => TestBars.Active
+        || !this.link.Connected
         || this.panel != Panel.None
         || this.ActiveSnapshot() is { Rows.Count: > 0 };
 
@@ -144,14 +149,34 @@ internal sealed class MeterWindow : Window
         && !Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene]
         && !Plugin.Condition[ConditionFlag.WatchingCutscene78]
+        && (TestBars.Active || this.ForceShow || !this.Settings.HideOutOfCombat || Plugin.Condition[ConditionFlag.InCombat])
+        && (TestBars.Active || this.ForceShow || !this.Settings.HideOutsideDuty || Plugin.Condition[ConditionFlag.BoundByDuty])
         && (!this.Settings.HideWhenEmpty || this.ForceShow || this.HasVisibleContent);
 
     private Snapshot? ActiveSnapshot()
     {
+        if (TestBars.Active) return TestBars.Sample();
         var wholeMatch = this.Settings.PvpWholeMatch && Plugin.PvpMatch;
         return this.overall
             ? this.link.History.Overall()
             : this.pinned ?? (wholeMatch ? this.link.History.Match : this.link.Current);
+    }
+
+    internal void SyncLook(bool overall, Snapshot? segment)
+    {
+        this.overall = overall;
+        this.pinned = segment;
+        this.scroll = 0;
+        this.lengths.Clear();
+    }
+
+    internal void ReturnToLive()
+    {
+        if (!this.overall && this.pinned is null) return;
+        this.overall = false;
+        this.pinned = null;
+        this.scroll = 0;
+        this.lengths.Clear();
     }
 
     public override void PreDraw()
@@ -161,9 +186,12 @@ internal sealed class MeterWindow : Window
 
         var folded = this.Settings.Collapsed;
 
+        var clickThrough = this.Settings.ClickThroughInCombat && Plugin.Condition[ConditionFlag.InCombat] && !TestBars.Active;
+
         this.Flags = BaseFlags
-                   | (this.Settings.Locked ? ImGuiWindowFlags.NoMove : ImGuiWindowFlags.None)
-                   | (this.Settings.Locked || ownGrip || folded ? ImGuiWindowFlags.NoResize : ImGuiWindowFlags.None);
+                   | (this.Settings.Locked || clickThrough ? ImGuiWindowFlags.NoMove : ImGuiWindowFlags.None)
+                   | (this.Settings.Locked || ownGrip || folded || clickThrough ? ImGuiWindowFlags.NoResize : ImGuiWindowFlags.None)
+                   | (clickThrough ? ImGuiWindowFlags.NoMouseInputs : ImGuiWindowFlags.None);
 
         this.SizeConstraints = new WindowSizeConstraints
         {
@@ -542,6 +570,7 @@ internal sealed class MeterWindow : Window
     {
         Metric.Rdps => rdpsReady ? "rDPS" : "rDPS · live",
         Metric.Healing => "Healing",
+        Metric.Overhealing => "Overhealing",
         Metric.DamageTaken => "Damage taken",
         Metric.HealingTaken => "Healing taken",
         _ => string.Empty,
@@ -551,6 +580,7 @@ internal sealed class MeterWindow : Window
     {
         Metric.Rdps => row.RdpsDamage > 0 ? row.RdpsDamage : row.Damage,
         Metric.Healing => row.Healed,
+        Metric.Overhealing => row.Healed * (row.OverHealPct / 100.0),
         Metric.DamageTaken => row.DamageTaken,
         Metric.HealingTaken => row.HealsTaken,
         _ => row.Damage,
@@ -565,6 +595,7 @@ internal sealed class MeterWindow : Window
             && this.viewShowLb == this.Settings.ShowLimitBreak
             && this.viewCountLb == this.Settings.CountLimitBreak
             && this.viewTeams == this.config.TeamColours
+            && this.viewAnon == this.config.AnonymizeNames
             && Math.Abs(this.viewBrightness - this.config.BarBrightness) < 0.0001f)
             return;
 
@@ -575,6 +606,7 @@ internal sealed class MeterWindow : Window
         this.viewShowLb = this.Settings.ShowLimitBreak;
         this.viewCountLb = this.Settings.CountLimitBreak;
         this.viewTeams = this.config.TeamColours;
+        this.viewAnon = this.config.AnonymizeNames;
         this.viewBrightness = this.config.BarBrightness;
 
         this.view.Clear();
@@ -593,7 +625,7 @@ internal sealed class MeterWindow : Window
             _ => 0,
         };
 
-        if (hadNpc || metric is Metric.DamageTaken or Metric.HealingTaken || (metric == Metric.Rdps && snap.RdpsReady))
+        if (hadNpc || metric is Metric.DamageTaken or Metric.HealingTaken or Metric.Overhealing || (metric == Metric.Rdps && snap.RdpsReady))
         {
             this.viewDenominator = 0;
             foreach (var r in sourceRows)
@@ -622,6 +654,7 @@ internal sealed class MeterWindow : Window
 
         var rank = 0;
         this.viewMax = 0;
+        var anonCounts = this.config.AnonymizeNames ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) : null;
 
         foreach (var row in rows)
         {
@@ -632,6 +665,7 @@ internal sealed class MeterWindow : Window
             {
                 Metric.Rdps => row.Rdps > 0 ? row.Rdps : row.Dps,
                 Metric.Healing => row.Hps,
+                Metric.Overhealing => snap.DurationSeconds > 0 ? total / snap.DurationSeconds : 0,
                 Metric.Damage => row.Dps,
                 _ => 0,
             };
@@ -651,7 +685,14 @@ internal sealed class MeterWindow : Window
                 ? $"{Format.Short(total)} ({Format.Short(rate)}, {share:N1}%)"
                 : $"{Format.Short(total)} ({share:N1}%)";
 
-            this.view.Add(new Rendered(rank, row, $"{rank}. {row.Name}", right,
+            var dispName = DiscordExport.DisplayName(row.Name, row.Job, row.IsSelf, this.link.LocalName, this.config.AnonymizeNames);
+            if (anonCounts is not null && !row.IsSelf && !IsLimitBreak(row.Name))
+            {
+                anonCounts[dispName] = anonCounts.GetValueOrDefault(dispName) + 1;
+                if (anonCounts[dispName] > 1) dispName = $"{dispName} #{anonCounts[dispName]}";
+            }
+
+            this.view.Add(new Rendered(rank, row, $"{rank}. {dispName}", right,
                 Tone(Teams.Colour(row, snap.TeamMode, this.config.TeamColours), this.config.BarBrightness)));
         }
     }
@@ -674,6 +715,8 @@ internal sealed class MeterWindow : Window
         }
 
         var segments = this.link.History.Recent();
+        if (this.config.HideShortPulls)
+            segments = segments.Where(s => s.DurationSeconds >= 10).ToList();
         this.DrawHeader("Segments", segments.Count == 1 ? "1 segment" : $"{segments.Count} segments",
                         atBottom: false);
 
@@ -735,6 +778,8 @@ internal sealed class MeterWindow : Window
         this.scroll = 0;
         this.lengths.Clear();
         this.panel = Panel.None;
+        if (this.config.SyncSegments)
+            this.SegmentChanged?.Invoke(this, overall, segment);
     }
 
     private static readonly (string Label, Metric Metric)[] Displays =
@@ -742,6 +787,7 @@ internal sealed class MeterWindow : Window
         ("Damage Done", Metric.Damage),
         ("rDPS (Beta)", Metric.Rdps),
         ("Healing Done", Metric.Healing),
+        ("Overhealing", Metric.Overhealing),
         ("Damage Taken", Metric.DamageTaken),
         ("Healing Taken", Metric.HealingTaken),
     };
@@ -840,13 +886,19 @@ internal sealed class MeterWindow : Window
                    ImGui.GetColorU32(Edge));
 
         var cog = lineHeight * IconScale;
+        var armed = DateTime.UtcNow < this.armedUntil;
+        var copiedNow = DateTime.UtcNow < this.copiedDiscordUntil;
+        var showButtons = !this.Settings.AutoHideHeaderButtons
+                       || ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem)
+                       || this.panel != Panel.None
+                       || armed
+                       || copiedNow;
+        var showClose = !this.Settings.CloseNeedsCtrl || ImGui.GetIO().KeyCtrl;
+        var buttonCount = !showButtons ? 0 : (showClose ? 8 : 7);
 
-        var closeAt = new Vector2(origin.X + avail - cog - TextInset,
-                                  textAt.Y + ((lineHeight - cog) * 0.5f));
-        var foldAt = closeAt with { X = closeAt.X - cog - 4f };
-        var cogAt = foldAt with { X = foldAt.X - cog - 4f };
-
-        var textWidth = avail - (cog * 7f) - 28f - (TextInset * 2f) - CaptionGap;
+        var textWidth = buttonCount > 0
+            ? avail - (cog * buttonCount) - (4f * buttonCount) - (TextInset * 2f) - CaptionGap
+            : avail - (TextInset * 2f) - CaptionGap;
 
         var rightWidth = ImGui.CalcTextSize(right).X * CaptionScale;
 
@@ -856,66 +908,188 @@ internal sealed class MeterWindow : Window
         Shadow(textAt with { X = textAt.X + TextInset }, ImGui.GetColorU32(ImGuiCol.Text),
                Fit(left, textWidth - rightWidth - CaptionGap));
 
-        if (IconButton("##close", closeAt, cog, FontAwesomeIcon.Times,
-                       "Close (/desmeter to reopen)", Dim with { W = 0.55f }))
+        if (showButtons)
         {
-            this.IsOpen = false;
-            this.Settings.Visible = false;
-            this.ForceShow = false;
-            this.config.Save();
-        }
+            var iconX = origin.X + avail - cog - TextInset;
+            var iconY = textAt.Y + ((lineHeight - cog) * 0.5f);
 
-        if (IconButton("##cog", cogAt, cog, FontAwesomeIcon.Cog, "Settings", Dim with { W = 0.55f }))
-        {
-
-            this.options.Target = this.Settings;
-            this.options.IsOpen = true;
-        }
-
-        var folded = this.Settings.Collapsed;
-
-        if (IconButton("##fold", foldAt, cog,
-                       folded ? FontAwesomeIcon.WindowRestore : FontAwesomeIcon.WindowMinimize,
-                       folded ? "Expand" : "Collapse", Dim with { W = 0.55f }))
-            this.ToggleFold();
-
-        var armed = DateTime.UtcNow < this.armedUntil;
-        var eraseAt = cogAt with { X = cogAt.X - cog - 4f };
-        var eraseIdle = armed ? new Vector4(0.90f, 0.35f, 0.30f, 1f) : Dim with { W = 0.55f };
-        var eraseTip = armed ? "Click again to reset" : "Reset";
-
-        var historyAt = eraseAt with { X = eraseAt.X - cog - 4f };
-        var segmentsAt = historyAt with { X = historyAt.X - cog - 4f };
-        var displaysAt = segmentsAt with { X = segmentsAt.X - cog - 4f };
-
-        if (IconButton("##displays", displaysAt, cog, FontAwesomeIcon.ChartBar,
-                       "Display", Dim with { W = 0.55f }))
-            this.OpenPanel(Panel.Displays);
-
-        if (IconButton("##segments", segmentsAt, cog, FontAwesomeIcon.LayerGroup,
-                       "Segments", Dim with { W = 0.55f }))
-            this.OpenPanel(Panel.Segments);
-
-        if (IconButton("##history", historyAt, cog, FontAwesomeIcon.History,
-                       "History", Dim with { W = 0.55f }))
-            this.OpenHistory?.Invoke();
-
-        if (IconButton("##clear", eraseAt, cog, FontAwesomeIcon.Eraser, eraseTip, eraseIdle))
-        {
-            if (armed)
+            if (showClose)
             {
-                this.Clear?.Invoke();
-                this.armedUntil = DateTime.MinValue;
+                if (IconButton("##close", new Vector2(iconX, iconY), cog, FontAwesomeIcon.Times,
+                               "Close (/desmeter to reopen)", Dim with { W = 0.55f }))
+                {
+                    this.IsOpen = false;
+                    this.Settings.Visible = false;
+                    this.ForceShow = false;
+                    this.config.Save();
+                }
+                iconX -= cog + 4f;
             }
-            else
-            {
 
-                this.armedUntil = DateTime.UtcNow.AddSeconds(3);
+            var folded = this.Settings.Collapsed;
+            if (IconButton("##fold", new Vector2(iconX, iconY), cog,
+                           folded ? FontAwesomeIcon.WindowRestore : FontAwesomeIcon.WindowMinimize,
+                           folded ? "Expand" : "Collapse", Dim with { W = 0.55f }))
+                this.ToggleFold();
+            iconX -= cog + 4f;
+
+            if (IconButton("##cog", new Vector2(iconX, iconY), cog, FontAwesomeIcon.Cog, "Settings", Dim with { W = 0.55f }))
+            {
+                this.options.Target = this.Settings;
+                this.options.IsOpen = true;
+            }
+            iconX -= cog + 4f;
+
+            var eraseIdle = armed ? new Vector4(0.90f, 0.35f, 0.30f, 1f) : Dim with { W = 0.55f };
+            var eraseTip = armed ? "Click again to reset" : "Reset";
+            if (IconButton("##clear", new Vector2(iconX, iconY), cog, FontAwesomeIcon.Eraser, eraseTip, eraseIdle))
+            {
+                if (armed)
+                {
+                    this.Clear?.Invoke();
+                    this.armedUntil = DateTime.MinValue;
+                }
+                else
+                {
+                    this.armedUntil = DateTime.UtcNow.AddSeconds(3);
+                }
+            }
+            iconX -= cog + 4f;
+
+            var copyCol = copiedNow ? new Vector4(0.35f, 0.88f, 0.52f, 1f) : Dim with { W = 0.55f };
+            if (IconButton("##copy", new Vector2(iconX, iconY), cog, FontAwesomeIcon.Copy,
+                           copiedNow ? "Copied for Discord!" : "Copy for Discord", copyCol))
+            {
+                if (this.shown is { Rows.Count: > 0 } sCopy)
+                {
+                    var md = sCopy.Scoreboard is { } sb && sCopy.Pvp
+                        ? DiscordExport.FormatPvp(sb, this.config, this.link.LocalName)
+                        : DiscordExport.FormatMeter(sCopy, this.Settings.Metric, this.config, this.Settings, this.link.LocalName);
+                    ImGui.SetClipboardText(md);
+                    this.copiedDiscordUntil = DateTime.UtcNow.AddSeconds(2.0);
+                }
+            }
+            iconX -= cog + 4f;
+
+            if (IconButton("##history", new Vector2(iconX, iconY), cog, FontAwesomeIcon.History,
+                           "History", Dim with { W = 0.55f }))
+                this.OpenHistory?.Invoke();
+            iconX -= cog + 4f;
+
+            if (IconButton("##segments", new Vector2(iconX, iconY), cog, FontAwesomeIcon.LayerGroup,
+                           "Segments", Dim with { W = 0.55f }))
+            {
+                ImGui.SetNextWindowPos(new Vector2(iconX, atBottom ? iconY - 4f : iconY + cog + 6f),
+                                       ImGuiCond.Appearing,
+                                       atBottom ? new Vector2(0.5f, 1f) : new Vector2(0.5f, 0f));
+                ImGui.OpenPopup("##dm_segments_pop");
+            }
+            iconX -= cog + 4f;
+
+            if (IconButton("##displays", new Vector2(iconX, iconY), cog, FontAwesomeIcon.ChartBar,
+                           "Display", Dim with { W = 0.55f }))
+            {
+                ImGui.SetNextWindowPos(new Vector2(iconX, atBottom ? iconY - 4f : iconY + cog + 6f),
+                                       ImGuiCond.Appearing,
+                                       atBottom ? new Vector2(0.5f, 1f) : new Vector2(0.5f, 0f));
+                ImGui.OpenPopup("##dm_display_pop");
             }
         }
+
+        this.DrawHeaderPopups();
 
         ImGui.SetCursorScreenPos(origin);
         ImGui.Dummy(new Vector2(avail, HeaderHeight));
+    }
+
+    private void DrawHeaderPopups()
+    {
+        ImGui.PushStyleColor(ImGuiCol.PopupBg, Frost);
+        ImGui.PushStyleColor(ImGuiCol.Border, Edge);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 6f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(6f, 4f));
+
+        if (ImGui.BeginPopup("##dm_display_pop"))
+        {
+            ImGui.TextColored(Dim, "DISPLAY");
+            ImGui.Separator();
+            foreach (var (label, metric) in Displays)
+            {
+                var active = this.Settings.Metric == metric;
+                if (active) ImGui.PushStyleColor(ImGuiCol.Text, UI.Neon.Accent);
+                if (ImGui.Selectable(label, active))
+                {
+                    this.Settings.Metric = metric;
+                    this.scroll = 0;
+                    this.lengths.Clear();
+                    this.config.Save();
+                    ImGui.CloseCurrentPopup();
+                }
+                if (active) ImGui.PopStyleColor();
+            }
+            ImGui.EndPopup();
+        }
+
+        if (ImGui.BeginPopup("##dm_segments_pop"))
+        {
+            var segments = this.link.History.Recent();
+            if (this.config.HideShortPulls)
+                segments = segments.Where(s => s.DurationSeconds >= 10).ToList();
+
+            var counted = this.link.History.OverallCount;
+            ImGui.TextColored(Dim, "SEGMENTS");
+            ImGui.Separator();
+
+            var overallLabel = counted == 1 ? "Overall  (1 pull here)" : $"Overall  ({counted} pulls here)";
+            if (this.overall) ImGui.PushStyleColor(ImGuiCol.Text, UI.Neon.Accent);
+            if (ImGui.Selectable(overallLabel, this.overall))
+            {
+                this.Look(overall: true, null);
+                ImGui.CloseCurrentPopup();
+            }
+            if (this.overall) ImGui.PopStyleColor();
+
+            var isLive = !this.overall && this.pinned is null;
+            if (isLive) ImGui.PushStyleColor(ImGuiCol.Text, UI.Neon.Accent);
+            if (ImGui.Selectable("Live  (Current)", isLive))
+            {
+                this.Look(overall: false, null);
+                ImGui.CloseCurrentPopup();
+            }
+            if (isLive) ImGui.PopStyleColor();
+
+            if (ImGui.Selectable("Pull History & Past Logs..."))
+            {
+                ImGui.CloseCurrentPopup();
+                this.OpenHistory?.Invoke();
+            }
+
+            if (segments.Count > 0)
+            {
+                ImGui.Separator();
+                var maxShow = Math.Min(segments.Count, 25);
+                for (var i = 0; i < maxShow; i++)
+                {
+                    var seg = segments[i];
+                    var picked = ReferenceEquals(this.pinned, seg);
+                    var res = seg.Killed ? " [Kill]" : seg.BossHpPct >= 0f ? $" [{seg.BossHpPct:0.0}%]" : string.Empty;
+                    var rowText = $"{seg.CapturedAt:HH:mm}  {seg.Title}{res}  ·  {seg.Duration}  ·  {Format.Short(seg.RaidDps)}##seg_{i}";
+                    if (picked) ImGui.PushStyleColor(ImGuiCol.Text, UI.Neon.Accent);
+                    if (ImGui.Selectable(rowText, picked))
+                    {
+                        this.Look(overall: false, seg);
+                        ImGui.CloseCurrentPopup();
+                    }
+                    if (picked) ImGui.PopStyleColor();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        ImGui.PopStyleVar(3);
+        ImGui.PopStyleColor(2);
     }
 
     private void Choice(string label, Metric metric, int index, float width, float rowHeight)

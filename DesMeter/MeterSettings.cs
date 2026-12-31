@@ -13,6 +13,8 @@ internal enum Metric
     HealingTaken,
 
     Rdps,
+
+    Overhealing,
 }
 
 [Serializable]
@@ -53,6 +55,16 @@ internal sealed class MeterSettings
 
     public bool ShowOnCombatStart { get; set; }
 
+    public bool AutoHideHeaderButtons { get; set; }
+
+    public bool CloseNeedsCtrl { get; set; }
+
+    public bool ClickThroughInCombat { get; set; }
+
+    public bool HideOutOfCombat { get; set; }
+
+    public bool HideOutsideDuty { get; set; }
+
     public bool Collapsed { get; set; }
 
     public float ExpandedHeight { get; set; }
@@ -75,7 +87,34 @@ internal sealed class MeterSettings
         Visible = true,
         HideWhenEmpty = this.HideWhenEmpty,
         ShowOnCombatStart = this.ShowOnCombatStart,
+        AutoHideHeaderButtons = this.AutoHideHeaderButtons,
+        CloseNeedsCtrl = this.CloseNeedsCtrl,
+        ClickThroughInCombat = this.ClickThroughInCombat,
+        HideOutOfCombat = this.HideOutOfCombat,
+        HideOutsideDuty = this.HideOutsideDuty,
 
         Locked = false,
     };
+
+    internal void CopyStyleFrom(MeterSettings src)
+    {
+        this.FontScale = src.FontScale;
+        this.RowHeight = src.RowHeight;
+        this.RowSpacing = src.RowSpacing;
+        this.HeaderClearance = src.HeaderClearance;
+        this.Background = src.Background;
+        this.HeaderAlpha = src.HeaderAlpha;
+        this.GrowUpward = src.GrowUpward;
+        this.SmoothBars = src.SmoothBars;
+        this.ShowLimitBreak = src.ShowLimitBreak;
+        this.CountLimitBreak = src.CountLimitBreak;
+        this.PvpWholeMatch = src.PvpWholeMatch;
+        this.HideWhenEmpty = src.HideWhenEmpty;
+        this.ShowOnCombatStart = src.ShowOnCombatStart;
+        this.AutoHideHeaderButtons = src.AutoHideHeaderButtons;
+        this.CloseNeedsCtrl = src.CloseNeedsCtrl;
+        this.ClickThroughInCombat = src.ClickThroughInCombat;
+        this.HideOutOfCombat = src.HideOutOfCombat;
+        this.HideOutsideDuty = src.HideOutsideDuty;
+    }
 }

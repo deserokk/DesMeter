@@ -181,19 +181,25 @@ public sealed class Plugin : IDalamudPlugin
         Teams.Scan();
         this.WatchToggleKey();
         var inCombat = Condition[ConditionFlag.InCombat];
-        if (!this.wasInCombat && inCombat && this.link.Connected && !this.link.Stalled)
+        if (!this.wasInCombat && inCombat)
         {
-            var reopened = false;
-            foreach (var m in this.meters)
+            if (this.config.AutoReturnToLive)
+                foreach (var m in this.meters) m.ReturnToLive();
+
+            if (this.link.Connected && !this.link.Stalled)
             {
-                if (m.Settings.ShowOnCombatStart && !m.IsOpen)
+                var reopened = false;
+                foreach (var m in this.meters)
                 {
-                    m.IsOpen = true;
-                    m.Settings.Visible = true;
-                    reopened = true;
+                    if (m.Settings.ShowOnCombatStart && !m.IsOpen)
+                    {
+                        m.IsOpen = true;
+                        m.Settings.Visible = true;
+                        reopened = true;
+                    }
                 }
+                if (reopened) this.config.Save();
             }
-            if (reopened) this.config.Save();
         }
         if (this.wasInCombat && !inCombat)
             this.pendingRdpsAt = DateTime.UtcNow.AddMilliseconds(1500);
@@ -472,6 +478,11 @@ public sealed class Plugin : IDalamudPlugin
 
         meter.OpenBreakdown = this.breakdown.Show;
         meter.OpenHistory = this.breakdown.ShowHistory;
+        meter.SegmentChanged = (source, overall, segment) =>
+        {
+            foreach (var other in this.meters)
+                if (!ReferenceEquals(other, source)) other.SyncLook(overall, segment);
+        };
 
         meter.Clear = this.ClearEverything;
         this.meters.Add(meter);
@@ -530,6 +541,7 @@ public sealed class Plugin : IDalamudPlugin
 
         this.config.Save();
 
+        TestBars.Active = false;
         this.link.History.Flush();
         this.pvpScoreboard.Dispose();
         this.link.Dispose();

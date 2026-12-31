@@ -77,6 +77,14 @@ internal sealed class Configuration : IPluginConfiguration
 
     public int LogRetentionDays;
 
+    public bool SyncSegments;
+
+    public bool AutoReturnToLive;
+
+    public bool AnonymizeNames;
+
+    public bool HideShortPulls;
+
     public bool CombinePets = true;
 
     internal void Save() => Plugin.PluginInterface.SavePluginConfig(this);

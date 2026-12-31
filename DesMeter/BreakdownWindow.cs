@@ -28,6 +28,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
     private int histSelectedLog;
     private bool histImporting;
     private string histImportStatus = string.Empty;
+    private DateTime copiedDiscordUntil = DateTime.MinValue;
     private bool restoredGeometry;
     private bool geometryDirty;
 
@@ -214,7 +215,24 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var closeLocalX = size.X - padR - btnBox;
         var minLocalX = closeLocalX - 4f * Chrome.Scale - btnBox;
         var histLocalX = minLocalX - 6f * Chrome.Scale - btnBox;
+        var copyLocalX = histLocalX - 4f * Chrome.Scale - btnBox;
         var btnLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+
+        if (!this.showHistory && this.snapshot is { Rows.Count: > 0 } copySnap)
+        {
+            var copied = DateTime.UtcNow < this.copiedDiscordUntil;
+            ImGui.SetCursorPos(new Vector2(copyLocalX, btnLocalY));
+            if (Chrome.IconPill("##dm_bd_copy", FontAwesomeIcon.Copy, btnBox, copied ? Neon.Green : Neon.Accent, subtle: !copied))
+            {
+                var md = copySnap.Scoreboard is { } sb && IsPvp(copySnap)
+                    ? DiscordExport.FormatPvp(sb, this.config, this.localName())
+                    : DiscordExport.FormatMeter(copySnap, Metric.Damage, this.config, new MeterSettings(), this.localName());
+                ImGui.SetClipboardText(md);
+                this.copiedDiscordUntil = DateTime.UtcNow.AddSeconds(2.0);
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(copied ? "Copied for Discord!" : "Copy summary for Discord");
+        }
 
         ImGui.SetCursorPos(new Vector2(histLocalX, btnLocalY));
         if (Chrome.IconPill("##dm_bd_hist", FontAwesomeIcon.History, btnBox, Neon.Accent, subtle: !this.showHistory))
@@ -359,7 +377,8 @@ internal sealed class BreakdownWindow : Window, IDisposable
         }
 
         var nameX = origin.X + 36f * ts;
-        var label = Chrome.Fit(this.Display(row.Name), MathF.Max(20f, origin.X + width - shareWidth - nameX - 6f * ts));
+        var shownName = DiscordExport.DisplayName(row.Name, row.Job, row.IsSelf, this.localName(), this.config.AnonymizeNames);
+        var label = Chrome.Fit(shownName, MathF.Max(20f, origin.X + width - shareWidth - nameX - 6f * ts));
         var line = ImGui.CalcTextSize(label);
         Chrome.TextAt(new Vector2(nameX, origin.Y + (rowH - line.Y) * 0.5f), label,
                       active ? accent : hovered ? Neon.Body : Neon.Dim);
@@ -1628,10 +1647,11 @@ internal sealed class BreakdownWindow : Window, IDisposable
 
                 var nameX = cursorX + iconSz + 6f * s;
                 var nameCol = r.IsSelf ? Neon.Accent : isSelected ? Neon.Body : Neon.Body;
-                var nameText = Chrome.Fit(r.Name, MathF.Max(40f, cellW - (nameX - cellPos.X) - 70f * ts));
+                var pvpName = DiscordExport.DisplayName(r.Name, r.Job, r.IsSelf, this.localName(), this.config.AnonymizeNames);
+                var nameText = Chrome.Fit(pvpName, MathF.Max(40f, cellW - (nameX - cellPos.X) - 70f * ts));
                 Chrome.TextAt(new Vector2(nameX, cellPos.Y), nameText, nameCol);
 
-                if (!string.IsNullOrEmpty(r.World))
+                if (!string.IsNullOrEmpty(r.World) && (!this.config.AnonymizeNames || r.IsSelf))
                 {
                     var nameW = ImGui.CalcTextSize(nameText).X;
                     using (Chrome.PushLabelFont())
@@ -1922,6 +1942,7 @@ internal sealed class BreakdownWindow : Window, IDisposable
         var filtered = new List<Snapshot>(recent.Count);
         foreach (var seg in recent)
         {
+            if (this.config.HideShortPulls && seg.DurationSeconds < 10) continue;
             var pvp = IsPvp(seg);
             if (pvp) pvpCount++; else pveCount++;
             totalSec += seg.DurationSeconds;

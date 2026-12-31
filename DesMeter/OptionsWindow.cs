@@ -63,6 +63,7 @@ internal sealed class OptionsWindow : Window
         (Metric.Damage,       "Damage Done"),
         (Metric.Rdps,         "rDPS (Beta)"),
         (Metric.Healing,      "Healing Done"),
+        (Metric.Overhealing,  "Overhealing"),
         (Metric.DamageTaken,  "Damage Taken"),
         (Metric.HealingTaken, "Healing Taken"),
     };
@@ -350,6 +351,27 @@ internal sealed class OptionsWindow : Window
 
         ImGui.SameLine(0f, gap);
 
+        if (Chrome.NeonButton(TestBars.Active ? "Stop Test Bars##dm_test_bars" : "Test Bars##dm_test_bars",
+                              TestBars.Active ? Neon.Amber : Neon.Dim, primary: TestBars.Active))
+            TestBars.Active = !TestBars.Active;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Shows mock 8-player bars so you can tune layout, fonts, and opacity in town.");
+
+        if (this.config.Windows.Count > 1)
+        {
+            ImGui.SameLine(0f, gap);
+            if (Chrome.NeonButton("Copy Style to All##dm_copy_style", Neon.Dim, primary: false))
+            {
+                foreach (var other in this.config.Windows)
+                    if (!ReferenceEquals(other, window)) other.CopyStyleFrom(window);
+                this.dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Applies this window's appearance and behavior settings to every other meter window.");
+        }
+
+        ImGui.SameLine(0f, gap);
+
         var ctrl = ImGui.GetIO().KeyCtrl;
         var canDelete = this.config.Windows.Count > 1;
         if (Chrome.NeonButton("Delete##dm_del_win", Neon.Red, primary: ctrl && canDelete, disabled: !ctrl || !canDelete))
@@ -469,6 +491,46 @@ internal sealed class OptionsWindow : Window
             this.dirty = true;
         }
 
+        var autoHideHdr = window.AutoHideHeaderButtons;
+        if (Chrome.ToggleRow("##dm_autohidehdr", "Auto-hide header buttons", ref autoHideHdr,
+                             "Hides the meter header icons until hovered, giving encounter titles more room."))
+        {
+            window.AutoHideHeaderButtons = autoHideHdr;
+            this.dirty = true;
+        }
+
+        var ctrlClose = window.CloseNeedsCtrl;
+        if (Chrome.ToggleRow("##dm_ctrlclose", "Hold Ctrl to show close (X) button", ref ctrlClose,
+                             "Prevents accidental mid-pull closes by hiding X unless Ctrl is held."))
+        {
+            window.CloseNeedsCtrl = ctrlClose;
+            this.dirty = true;
+        }
+
+        var clickThrough = window.ClickThroughInCombat;
+        if (Chrome.ToggleRow("##dm_clickthrough", "Click-through in combat", ref clickThrough,
+                             "Ignores mouse clicks on the meter while in combat; full hover/click returns out of combat."))
+        {
+            window.ClickThroughInCombat = clickThrough;
+            this.dirty = true;
+        }
+
+        var hideOoc = window.HideOutOfCombat;
+        if (Chrome.ToggleRow("##dm_hideooc", "Hide out of combat", ref hideOoc,
+                             "Hides this meter whenever you are out of combat (overridden by /desmeter or Test Bars)."))
+        {
+            window.HideOutOfCombat = hideOoc;
+            this.dirty = true;
+        }
+
+        var hideOutside = window.HideOutsideDuty;
+        if (Chrome.ToggleRow("##dm_hideduty", "Hide outside duties", ref hideOutside,
+                             "Hides this meter in towns and open-world zones."))
+        {
+            window.HideOutsideDuty = hideOutside;
+            this.dirty = true;
+        }
+
         var pvp = window.PvpWholeMatch;
         if (Chrome.ToggleRow("##dm_pvp", "PvP whole-match tally", ref pvp, "Accumulates the entire match instead of resetting per skirmish."))
         {
@@ -538,6 +600,38 @@ internal sealed class OptionsWindow : Window
                              "On wipes, ignores deaths more than 3s after the initial fatal cluster in the final 30s."))
         {
             this.config.ExcludeWipeDeaths = excludeWipe;
+            this.dirty = true;
+        }
+
+        var syncSeg = this.config.SyncSegments;
+        if (Chrome.ToggleRow("##dm_syncseg", "Sync segments across all windows", ref syncSeg,
+                             "Switching segments on one meter switches all sibling meter windows to match."))
+        {
+            this.config.SyncSegments = syncSeg;
+            this.dirty = true;
+        }
+
+        var autoLive = this.config.AutoReturnToLive;
+        if (Chrome.ToggleRow("##dm_autolive", "Return pinned windows to Live on new pull", ref autoLive,
+                             "Automatically switches back to Live when entering combat."))
+        {
+            this.config.AutoReturnToLive = autoLive;
+            this.dirty = true;
+        }
+
+        var anon = this.config.AnonymizeNames;
+        if (Chrome.ToggleRow("##dm_anon", "Anonymize party names (Streamer Mode)", ref anon,
+                             "Replaces other players' names with job labels across meters, Breakdown, and Discord copy."))
+        {
+            this.config.AnonymizeNames = anon;
+            this.dirty = true;
+        }
+
+        var shortPulls = this.config.HideShortPulls;
+        if (Chrome.ToggleRow("##dm_shortpulls", "Hide pulls under 10s in History & Segments", ref shortPulls,
+                             "Filters accidental facepulls out of Segments and Pull Progression."))
+        {
+            this.config.HideShortPulls = shortPulls;
             this.dirty = true;
         }
 
