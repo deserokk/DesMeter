@@ -183,6 +183,7 @@ public sealed class Plugin : IDalamudPlugin
         var inCombat = Condition[ConditionFlag.InCombat];
         if (!this.wasInCombat && inCombat)
         {
+            LiveMistakes.Reset();
             if (this.config.AutoReturnToLive)
                 foreach (var m in this.meters) m.ReturnToLive();
 
@@ -210,10 +211,11 @@ public sealed class Plugin : IDalamudPlugin
         if (this.pendingRdpsAt != DateTime.MinValue && DateTime.UtcNow >= this.pendingRdpsAt)
         {
             this.pendingRdpsAt = DateTime.MinValue;
-            if (this.link.Current is { } finished && this.meters.Exists(m => m.Settings.Metric == Metric.Rdps))
+            if (this.link.Current is { } finished)
                 LogReader.StampRdpsAsync(finished, this.link.LocalName);
         }
 
+        LiveMistakes.Tick(inCombat, PvpMatch);
         this.recorder.Tick(inCombat, PvpMatch);
         this.CheckIinactHeartbeat(inCombat);
         this.TrackBossHp(inCombat);

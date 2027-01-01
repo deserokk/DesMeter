@@ -1263,7 +1263,16 @@ internal sealed class MeterWindow : Window
             }
         }
 
-        var mistakes = row.DamageDowns + row.Vulns;
+        var rowDd = row.DamageDowns;
+        var rowVuln = row.Vulns;
+        if (this.pinned is null && rowDd == 0 && rowVuln == 0)
+        {
+            var lookupName = row.Name == "YOU" && this.link.LocalName.Length > 0 ? this.link.LocalName : row.Name;
+            var (lDd, lVuln) = LiveMistakes.Get(lookupName);
+            rowDd = lDd;
+            rowVuln = lVuln;
+        }
+        var mistakes = rowDd + rowVuln;
         if (mistakes > 0)
         {
             var warnSize = ImGui.GetFontSize() * 0.92f;
@@ -1277,7 +1286,7 @@ internal sealed class MeterWindow : Window
                 warnW = ImGui.CalcTextSize(warnGlyph).X * (warnSize / MathF.Max(1f, ImGui.GetFontSize()));
             }
 
-            var warnColour = row.DamageDowns > 0
+            var warnColour = rowDd > 0
                 ? ImGui.GetColorU32(new Vector4(1f, 0.78f, 0.30f, 0.96f))
                 : white;
             var warnY = p.Y + ((h - warnSize) * 0.5f);
