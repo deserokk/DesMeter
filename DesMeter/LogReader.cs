@@ -439,7 +439,8 @@ internal static class LogReader
         var rawRecaps = new Dictionary<string, List<(DateTime At, string Blow, string Killer, List<RecapEvent> Events)>>(StringComparer.Ordinal);
         var rawMistakes = new Dictionary<string, List<(DateTime At, string Kind, string Ability, string Source, int Stacks)>>(StringComparer.Ordinal);
         var activeMistakes = new Dictionary<(string Player, string Status), (DateTime LastAt, DateTime ExpiresAt, int Stacks)>();
-        var lastEnemyAction = new Dictionary<(string Player, string Source), (DateTime At, string Ability)>();
+        var lastEnemyAction = new Dictionary<(string Player, string SourceId), (DateTime At, string Ability)>();
+        var lastEnemyActionByName = new Dictionary<(string Player, string Source), (DateTime At, string Ability)>();
         var lastEnemyActionAny = new Dictionary<string, (DateTime At, string Ability, string Source)>(StringComparer.Ordinal);
         var targetTotals = new Dictionary<(string Player, string Target), (double Damage, int Hits)>();
         var damageEvents = new List<(DateTime At, string Player, long Amount)>();
@@ -668,7 +669,8 @@ internal static class LogReader
                     && !f[5].Equals("attack", StringComparison.OrdinalIgnoreCase)
                     && !f[5].StartsWith("unknown_", StringComparison.OrdinalIgnoreCase))
                 {
-                    lastEnemyAction[(f[7], f[3])] = (at, f[5]);
+                    lastEnemyAction[(f[7], f[2])] = (at, f[5]);
+                    lastEnemyActionByName[(f[7], f[3])] = (at, f[5]);
                     lastEnemyActionAny[f[7]] = (at, f[5], f[3]);
                 }
 
@@ -1041,7 +1043,12 @@ internal static class LogReader
                             var causeAbility = string.Empty;
                             var causeSource = source;
                             var hasFreshHit = false;
-                            if (lastEnemyAction.TryGetValue((f[8], source), out var hitBySrc) && Math.Abs((when - hitBySrc.At).TotalSeconds) <= 2.5)
+                            if (lastEnemyAction.TryGetValue((f[8], f[5]), out var hitById) && Math.Abs((when - hitById.At).TotalSeconds) <= 2.5)
+                            {
+                                causeAbility = hitById.Ability;
+                                hasFreshHit = true;
+                            }
+                            else if (lastEnemyActionByName.TryGetValue((f[8], source), out var hitBySrc) && Math.Abs((when - hitBySrc.At).TotalSeconds) <= 2.5)
                             {
                                 causeAbility = hitBySrc.Ability;
                                 hasFreshHit = true;
