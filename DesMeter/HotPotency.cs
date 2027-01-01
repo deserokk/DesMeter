@@ -25,6 +25,7 @@ internal static class HotPotency
 
         ["Whispering Dawn"] = 80,
         ["Angel's Whisper"] = 80,
+        ["Angels' Whisper"] = 80,
         ["Sacred Soil"] = 100,
         ["Fey Union"] = 300,
         ["Seraphism"] = 100,
@@ -61,7 +62,7 @@ internal static class HotPotency
         ["Equilibrium"] = 5, ["Shake It Off (Over Time)"] = 5, ["Primeval Impulse"] = 5,
         ["Aurora"] = 6,
         ["Regen"] = 6, ["Medica II"] = 5, ["Medica III"] = 5, ["Asylum"] = 8, ["Divine Aura"] = 5, ["Divine Caress"] = 5,
-        ["Whispering Dawn"] = 7, ["Angel's Whisper"] = 7, ["Sacred Soil"] = 5, ["Fey Union"] = 20, ["Seraphism"] = 7,
+        ["Whispering Dawn"] = 7, ["Angel's Whisper"] = 7, ["Angels' Whisper"] = 7, ["Sacred Soil"] = 5, ["Fey Union"] = 20, ["Seraphism"] = 7,
         ["Aspected Benefic"] = 5, ["Aspected Helios"] = 5, ["Helios Conjunction"] = 5, ["Wheel of Fortune"] = 5, ["Opposition"] = 5, ["The Ewer"] = 5,
         ["Physis"] = 5, ["Physis II"] = 5, ["Kerakeia"] = 5,
         ["Angel's Snack"] = 5, ["Spick-and-Span"] = 5,

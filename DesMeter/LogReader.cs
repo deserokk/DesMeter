@@ -1011,6 +1011,9 @@ internal static class LogReader
                 var statusHex = f[2].TrimStart('0');
                 statusNames[statusHex] = status;
                 var source = f[6];
+                if (!players.Contains(source) && ownerOf.TryGetValue(f[5], out var statusOwner)
+                    && names.TryGetValue(statusOwner, out var statusOwnerName) && players.Contains(statusOwnerName))
+                    source = statusOwnerName;
                 var target = f[7];
                 var key = (target, status, source);
                 var isDot = DotPotency.ByStatus.ContainsKey(status);
@@ -1288,6 +1291,9 @@ internal static class LogReader
                 if (f[5] != "0" && statusNames.TryGetValue(tickStatusHex, out var named))
                 {
                     var caster = names.GetValueOrDefault(f[17], string.Empty);
+                    if (!players.Contains(caster) && ownerOf.TryGetValue(f[17], out var tickOwner)
+                        && names.TryGetValue(tickOwner, out var tickOwnerName) && players.Contains(tickOwnerName))
+                        caster = tickOwnerName;
                     tickingAlone.Add(named);
 
                     if (!players.Contains(caster))

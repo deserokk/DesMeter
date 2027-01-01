@@ -1329,11 +1329,17 @@ internal sealed class MeterWindow : Window
     }
 
     private List<MeterRow> Combine(List<MeterRow> rows)
+        => this.config.CombinePets ? FoldPets(rows, this.link.LocalName) : rows;
+
+    internal static List<MeterRow> FoldPets(List<MeterRow> rows, string localName)
     {
-        if (!this.config.CombinePets) return rows;
+        static bool MatchesOwner(MeterRow candidate, string ownerName, string local)
+            => candidate.Name == ownerName
+            || (candidate.IsSelf && ownerName == "YOU")
+            || (candidate.IsSelf && local.Length > 0 && string.Equals(ownerName, local, StringComparison.OrdinalIgnoreCase));
 
         var kept = rows.Where(row => OwnerOf(row.Name) is not { } owner
-                                  || rows.All(other => other.Name != owner)
+                                  || !rows.Exists(other => MatchesOwner(other, owner, localName))
                                   || !ReallyAPet(row.Name[..row.Name.LastIndexOf(" (", StringComparison.Ordinal)]))
                        .ToList();
 
@@ -1343,7 +1349,7 @@ internal sealed class MeterWindow : Window
 
             foreach (var pet in rows)
             {
-                if (OwnerOf(pet.Name) != owner.Name) continue;
+                if (OwnerOf(pet.Name) is not { } petOwner || !MatchesOwner(owner, petOwner, localName)) continue;
                 if (!ReallyAPet(pet.Name[..pet.Name.LastIndexOf(" (", StringComparison.Ordinal)])) continue;
 
                 owner = owner with
@@ -1368,7 +1374,26 @@ internal sealed class MeterWindow : Window
         return kept;
     }
 
-    private static readonly Dictionary<string, bool> PetCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, bool> PetCache = new(StringComparer.Ordinal)
+    {
+
+        ["Eos"] = true,
+        ["Selene"] = true,
+        ["Seraph"] = true,
+        ["Carbuncle"] = true,
+        ["Ruby Carbuncle"] = true,
+        ["Topaz Carbuncle"] = true,
+        ["Emerald Carbuncle"] = true,
+        ["Demi-Bahamut"] = true,
+        ["Demi-Phoenix"] = true,
+        ["Solar Bahamut"] = true,
+        ["Automaton Queen"] = true,
+        ["Rook Autoturret"] = true,
+        ["Esteem"] = true,
+        ["Bunshin"] = true,
+        ["Earthly Star"] = true,
+        ["Liturgic Bell"] = true,
+    };
 
     private static bool ReallyAPet(string name)
     {
