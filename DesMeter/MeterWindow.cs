@@ -682,8 +682,8 @@ internal sealed class MeterWindow : Window
             if (total > this.viewMax) this.viewMax = total;
 
             var right = rate > 0
-                ? $"{Format.Short(total)} ({Format.Short(rate)}, {share:N1}%)"
-                : $"{Format.Short(total)} ({share:N1}%)";
+                ? $"{Format.Compact(total)} ({Format.Compact(rate)}, {share:N1}%)"
+                : $"{Format.Compact(total)} ({share:N1}%)";
 
             var dispName = DiscordExport.DisplayName(row.Name, row.Job, row.IsSelf, this.link.LocalName, this.config.AnonymizeNames);
             if (anonCounts is not null && !row.IsSelf && !IsLimitBreak(row.Name))
@@ -1228,40 +1228,15 @@ internal sealed class MeterWindow : Window
         var left = entry.Left;
 
         var right = entry.Right;
-        var rightWidth = ImGui.CalcTextSize(right).X;
+        var baseFont = ImGui.GetFont();
+        var baseSize = ImGui.GetFontSize();
+        var rightSize = baseSize * 0.90f;
+        var rightScale = rightSize / MathF.Max(1f, baseSize);
+        var rightWidth = ImGui.CalcTextSize(right).X * rightScale;
+        var rightX = p.X + width - rightWidth - 6f;
         var white = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.96f));
         var textY = p.Y + ((h - ImGui.GetTextLineHeight()) * 0.5f);
-
-        var nameAt = new Vector2(barX + h + 4f, textY);
-        Shadow(nameAt, white, left);
-
-        var markX = nameAt.X + ImGui.CalcTextSize(left).X + 7f;
-
-        if (row.Deaths > 0)
-        {
-
-            var deathColour = white;
-            var mark = "†";
-
-            if (this.config.DeathSkull)
-            {
-                using (Plugin.PluginInterface.UiBuilder.IconFontHandle.Push())
-                    mark = FontAwesomeIcon.Skull.ToIconString();
-            }
-
-            markX += Big(dl, new Vector2(markX, textY), h, deathColour, mark, this.config.DeathSkull) + 3f;
-
-            if (row.Deaths > 1)
-            {
-                var num = row.Deaths.ToString();
-                Shadow(new Vector2(markX, textY), deathColour, num);
-                markX += ImGui.CalcTextSize(num).X + 6f;
-            }
-            else
-            {
-                markX += 4f;
-            }
-        }
+        var rightY = p.Y + ((h - rightSize) * 0.5f);
 
         var rowDd = row.DamageDowns;
         var rowVuln = row.Vulns;
@@ -1273,29 +1248,82 @@ internal sealed class MeterWindow : Window
             rowVuln = lVuln;
         }
         var mistakes = rowDd + rowVuln;
+
+        var marksWidth = 0f;
+        var deathMark = "†";
+        if (row.Deaths > 0)
+        {
+            float dw;
+            if (this.config.DeathSkull)
+            {
+                using (Plugin.PluginInterface.UiBuilder.IconFontHandle.Push())
+                {
+                    deathMark = FontAwesomeIcon.Skull.ToIconString();
+                    dw = ImGui.CalcTextSize(deathMark).X * DeathScale;
+                }
+            }
+            else
+            {
+                dw = ImGui.CalcTextSize(deathMark).X * DeathScale;
+            }
+            marksWidth += 6f + dw + 2f;
+            if (row.Deaths > 1) marksWidth += ImGui.CalcTextSize(row.Deaths.ToString()).X + 2f;
+        }
+
+        var warnSize = baseSize * 0.82f;
+        var warnGlyph = string.Empty;
+        ImFontPtr iconFont = default;
+        var warnW = 0f;
         if (mistakes > 0)
         {
-            var warnSize = ImGui.GetFontSize() * 0.92f;
-            string warnGlyph;
-            ImFontPtr iconFont;
-            float warnW;
             using (Plugin.PluginInterface.UiBuilder.IconFontHandle.Push())
             {
                 iconFont = ImGui.GetFont();
                 warnGlyph = FontAwesomeIcon.ExclamationTriangle.ToIconString();
                 warnW = ImGui.CalcTextSize(warnGlyph).X * (warnSize / MathF.Max(1f, ImGui.GetFontSize()));
             }
+            marksWidth += (row.Deaths > 0 ? 4f : 6f) + warnW + 2f;
+            if (mistakes > 1) marksWidth += ImGui.CalcTextSize(mistakes.ToString()).X + 2f;
+        }
 
+        var nameAt = new Vector2(barX + h + 4f, textY);
+        var maxNameW = MathF.Max(20f, rightX - nameAt.X - marksWidth - 8f);
+        var shownLeft = UI.Chrome.Fit(left, maxNameW);
+        Shadow(nameAt, white, shownLeft);
+
+        var markX = nameAt.X + ImGui.CalcTextSize(shownLeft).X + 6f;
+
+        if (row.Deaths > 0)
+        {
+            var deathColour = white;
+            markX += Big(dl, new Vector2(markX, textY), h, deathColour, deathMark, this.config.DeathSkull) + 2f;
+            if (row.Deaths > 1)
+            {
+                var num = row.Deaths.ToString();
+                Shadow(new Vector2(markX, textY), deathColour, num);
+                markX += ImGui.CalcTextSize(num).X + 4f;
+            }
+            else
+            {
+                markX += 3f;
+            }
+        }
+
+        if (mistakes > 0)
+        {
             var warnColour = rowDd > 0
                 ? ImGui.GetColorU32(new Vector4(1f, 0.78f, 0.30f, 0.96f))
                 : white;
             var warnY = p.Y + ((h - warnSize) * 0.5f);
             dl.AddText(iconFont, warnSize, new Vector2(markX + 1f, warnY + 1f), ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.8f)), warnGlyph);
             dl.AddText(iconFont, warnSize, new Vector2(markX, warnY), warnColour, warnGlyph);
-            markX += warnW + 3f;
+            markX += warnW + 2f;
             if (mistakes > 1) Shadow(new Vector2(markX, textY), warnColour, mistakes.ToString());
         }
-        Shadow(new Vector2(p.X + width - rightWidth - 6, textY), white, right);
+
+        var shadowCol = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.75f));
+        dl.AddText(baseFont, rightSize, new Vector2(rightX + 1f, rightY + 1f), shadowCol, right);
+        dl.AddText(baseFont, rightSize, new Vector2(rightX, rightY), white, right);
 
         ImGui.Dummy(new Vector2(width, rowHeight));
     }
