@@ -113,8 +113,10 @@ internal static class LiveMistakes
             else
             {
 
-                if (stacks > prev.Stacks || rem > prev.Remaining + 3.0f)
-                    Increment(name, isDd);
+                var refreshed = isDd
+                    ? (stacks > prev.Stacks || rem > prev.Remaining + 3.0f)
+                    : (stacks > prev.Stacks || (stacks >= 16 && rem > prev.Remaining + 3.0f));
+                if (refreshed) Increment(name, isDd);
                 Active[key] = (rem, stacks, true);
             }
         }

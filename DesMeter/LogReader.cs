@@ -438,6 +438,7 @@ internal static class LogReader
         var recentRecap = new Dictionary<string, List<RecapEvent>>(StringComparer.Ordinal);
         var rawRecaps = new Dictionary<string, List<(DateTime At, string Blow, string Killer, List<RecapEvent> Events)>>(StringComparer.Ordinal);
         var rawMistakes = new Dictionary<string, List<(DateTime At, string Kind, string Ability, string Source, int Stacks)>>(StringComparer.Ordinal);
+        var activeMistakes = new Dictionary<(string Player, string Status), (DateTime LastAt, DateTime ExpiresAt, int Stacks)>();
         var lastEnemyAction = new Dictionary<(string Player, string Source), (DateTime At, string Ability)>();
         var lastEnemyActionAny = new Dictionary<string, (DateTime At, string Ability, string Source)>(StringComparer.Ordinal);
         var targetTotals = new Dictionary<(string Player, string Target), (double Damage, int Hits)>();
@@ -663,7 +664,9 @@ internal static class LogReader
                 var sMaxHp = ParseLong(f[35]);
                 if (sMaxHp > 0) maxHpNow[f[2]] = sMaxHp;
 
-                if (onPlayer && f[5].Length > 0 && !f[5].Equals("attack", StringComparison.OrdinalIgnoreCase))
+                if (onPlayer && f[5].Length > 0
+                    && !f[5].Equals("attack", StringComparison.OrdinalIgnoreCase)
+                    && !f[5].StartsWith("unknown_", StringComparison.OrdinalIgnoreCase))
                 {
                     lastEnemyAction[(f[7], f[3])] = (at, f[5]);
                     lastEnemyActionAny[f[7]] = (at, f[5], f[3]);
@@ -1020,31 +1023,65 @@ internal static class LogReader
                     lastRez = when;
                 }
 
-                if (type is "26" && players.Contains(f[8]) && status is "Damage Down" or "Vulnerability Up")
+                if (players.Contains(f[8]) && status is "Damage Down" or "Vulnerability Up")
                 {
-                    var dur = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var dM) ? dM : 0;
-                    var isMistake = (status == "Damage Down" && dur >= 15.0)
-                                 || (status == "Vulnerability Up" && dur >= 30.0);
-                    if (isMistake)
+                    var mKey = (f[8], status);
+                    if (type is "30")
                     {
-                        if (!rawMistakes.TryGetValue(f[8], out var mlist))
-                            rawMistakes[f[8]] = mlist = new List<(DateTime, string, string, string, int)>();
-                        var dup = mlist.Count > 0 && mlist[^1].Kind == status && (when - mlist[^1].At).TotalSeconds < 1.0;
-                        if (!dup)
+                        activeMistakes.Remove(mKey);
+                    }
+                    else
+                    {
+                        var dur = double.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var dM) ? dM : 0;
+                        var isMistake = (status == "Damage Down" && dur >= 15.0)
+                                     || (status == "Vulnerability Up" && dur >= 30.0);
+                        if (isMistake)
                         {
                             var stacks = f.Length > 9 && int.TryParse(f[9], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var st) && st > 0 ? st : 1;
                             var causeAbility = string.Empty;
                             var causeSource = source;
+                            var hasFreshHit = false;
                             if (lastEnemyAction.TryGetValue((f[8], source), out var hitBySrc) && Math.Abs((when - hitBySrc.At).TotalSeconds) <= 2.5)
                             {
                                 causeAbility = hitBySrc.Ability;
+                                hasFreshHit = true;
                             }
                             else if (lastEnemyActionAny.TryGetValue(f[8], out var hitAny) && Math.Abs((when - hitAny.At).TotalSeconds) <= 2.5)
                             {
                                 causeAbility = hitAny.Ability;
                                 if (string.IsNullOrEmpty(causeSource)) causeSource = hitAny.Source;
+                                hasFreshHit = true;
                             }
-                            mlist.Add((when, status, causeAbility, causeSource, stacks));
+
+                            var isNew = false;
+                            if (!activeMistakes.TryGetValue(mKey, out var active) || when >= active.ExpiresAt)
+                            {
+                                isNew = true;
+                            }
+                            else if (status == "Vulnerability Up")
+                            {
+
+                                isNew = stacks > active.Stacks
+                                     || (stacks >= 16 && hasFreshHit && (when - active.LastAt).TotalSeconds >= 2.0);
+                            }
+                            else
+                            {
+
+                                isNew = hasFreshHit && (when - active.LastAt).TotalSeconds >= 1.5;
+                            }
+
+                            if (isNew)
+                            {
+                                if (!rawMistakes.TryGetValue(f[8], out var mlist))
+                                    rawMistakes[f[8]] = mlist = new List<(DateTime, string, string, string, int)>();
+                                mlist.Add((when, status, causeAbility, causeSource, stacks));
+                                activeMistakes[mKey] = (when, when.AddSeconds(dur), stacks);
+                            }
+                            else
+                            {
+
+                                activeMistakes[mKey] = (active.LastAt, when.AddSeconds(dur), Math.Max(active.Stacks, stacks));
+                            }
                         }
                     }
                 }
