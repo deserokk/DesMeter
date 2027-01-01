@@ -203,69 +203,125 @@ internal sealed class RdpsCalculator
             if (hit.ExternalBuffs is not { Count: > 0 } buffs) continue;
 
             var attackerSummary = Get(hit.Attacker);
+            var cu = baseCrit.GetValueOrDefault(hit.Attacker, 0.20);
+            var du = baseDh.GetValueOrDefault(hit.Attacker, 0.15);
+            var mc = Math.Max(1.40, cu + 1.35);
+            const double md = 1.25;
 
-            var totalMult = 1.0;
-            var sumLog = 0.0;
+            var flatMult = 1.0;
+            var sumFlatLog = 0.0;
+            var sumAutoCrit = 0.0;
+            var sumAutoDh = 0.0;
+            var sumDc = 0.0;
+            var sumDd = 0.0;
+
             foreach (var b in buffs)
             {
-                if (b.FlatPct <= 0) continue;
-                var factor = 1.0 + b.FlatPct;
-                totalMult *= factor;
-                sumLog += Math.Log(factor);
-            }
-
-            var afterPct = hit.Amount / totalMult;
-            var flatBonus = hit.Amount - afterPct;
-
-            if (flatBonus > 0 && sumLog > 0)
-            {
-                foreach (var b in buffs)
+                if (b.FlatPct > 0)
                 {
-                    if (b.FlatPct <= 0) continue;
-                    var share = flatBonus * (Math.Log(1.0 + b.FlatPct) / sumLog);
-                    Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, share);
+                    var factor = 1.0 + b.FlatPct;
+                    flatMult *= factor;
+                    sumFlatLog += Math.Log(factor);
+                }
+
+                if (b.CritPct > 0)
+                {
+                    if (hit.GuaranteedCrit) sumAutoCrit += b.CritPct;
+                    else if (hit.Crit) sumDc += b.CritPct;
+                }
+
+                if (b.DirectHitPct > 0)
+                {
+                    if (hit.GuaranteedDh) sumAutoDh += b.DirectHitPct;
+                    else if (hit.DirectHit) sumDd += b.DirectHitPct;
                 }
             }
 
-            var cu = baseCrit.GetValueOrDefault(hit.Attacker, 0.20);
-            var du = baseDh.GetValueOrDefault(hit.Attacker, 0.15);
-            var critMult = Math.Max(1.40, cu + 1.35);
+            var autoCritMult = sumAutoCrit > 0 ? 1.0 + (sumAutoCrit * (mc - 1.0)) : 1.0;
+            var autoDhMult = sumAutoDh > 0 ? 1.0 + (sumAutoDh * 0.25) : 1.0;
+            var autoCritLog = autoCritMult > 1.0 ? Math.Log(autoCritMult) : 0.0;
+            var autoDhLog = autoDhMult > 1.0 ? Math.Log(autoDhMult) : 0.0;
 
-            if (hit.Crit && !hit.GuaranteedCrit)
+            var effFlatMult = flatMult * autoCritMult * autoDhMult;
+            var effFlatLog = sumFlatLog + autoCritLog + autoDhLog;
+
+            var pCrit = sumDc > 0 ? sumDc / Math.Min(1.0, cu + sumDc) : 0.0;
+            var pDh = sumDd > 0 ? sumDd / Math.Min(1.0, du + sumDd) : 0.0;
+            var logMc = Math.Log(mc);
+            var logMd = Math.Log(md);
+
+            void AllocatePortion(double portionDamage, bool includeCrit, bool includeDh)
             {
-                var sumDc = 0.0;
-                foreach (var b in buffs) sumDc += b.CritPct;
-                if (sumDc > 0)
+                if (portionDamage <= 0) return;
+
+                var mult = effFlatMult * (includeCrit ? mc : 1.0) * (includeDh ? md : 1.0);
+                if (mult <= 1.0000001) return;
+
+                var totalLog = effFlatLog + (includeCrit ? logMc : 0.0) + (includeDh ? logMd : 0.0);
+                if (totalLog <= 0) return;
+
+                var extra = portionDamage * (1.0 - (1.0 / mult));
+
+                if (sumFlatLog > 0)
                 {
-                    var cb = Math.Min(1.0, cu + sumDc);
-                    var critExtra = afterPct * ((critMult - 1.0) / critMult);
-                    var totalCritCredit = critExtra * (sumDc / cb);
+                    foreach (var b in buffs)
+                    {
+                        if (b.FlatPct <= 0) continue;
+                        var share = extra * (Math.Log(1.0 + b.FlatPct) / totalLog);
+                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, share);
+                    }
+                }
+
+                if (autoCritLog > 0 && sumAutoCrit > 0)
+                {
+                    var pool = extra * (autoCritLog / totalLog);
                     foreach (var b in buffs)
                     {
                         if (b.CritPct <= 0) continue;
-                        var share = totalCritCredit * (b.CritPct / sumDc);
-                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, share);
+                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, pool * (b.CritPct / sumAutoCrit));
+                    }
+                }
+
+                if (autoDhLog > 0 && sumAutoDh > 0)
+                {
+                    var pool = extra * (autoDhLog / totalLog);
+                    foreach (var b in buffs)
+                    {
+                        if (b.DirectHitPct <= 0) continue;
+                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, pool * (b.DirectHitPct / sumAutoDh));
+                    }
+                }
+
+                if (includeCrit && sumDc > 0)
+                {
+                    var pool = extra * (logMc / totalLog);
+                    foreach (var b in buffs)
+                    {
+                        if (b.CritPct <= 0) continue;
+                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, pool * (b.CritPct / sumDc));
+                    }
+                }
+
+                if (includeDh && sumDd > 0)
+                {
+                    var pool = extra * (logMd / totalLog);
+                    foreach (var b in buffs)
+                    {
+                        if (b.DirectHitPct <= 0) continue;
+                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, pool * (b.DirectHitPct / sumDd));
                     }
                 }
             }
 
-            if (hit.DirectHit && !hit.GuaranteedDh)
-            {
-                var sumDd = 0.0;
-                foreach (var b in buffs) sumDd += b.DirectHitPct;
-                if (sumDd > 0)
-                {
-                    var db = Math.Min(1.0, du + sumDd);
-                    var dhExtra = afterPct * (0.25 / 1.25);
-                    var totalDhCredit = dhExtra * (sumDd / db);
-                    foreach (var b in buffs)
-                    {
-                        if (b.DirectHitPct <= 0) continue;
-                        var share = totalDhCredit * (b.DirectHitPct / sumDd);
-                        Transfer(attackerSummary, Get(b.Source), hit.Attacker, b.Name, share);
-                    }
-                }
-            }
+            var w0 = (1.0 - pCrit) * (1.0 - pDh);
+            var w1 = pCrit * (1.0 - pDh);
+            var w2 = (1.0 - pCrit) * pDh;
+            var w3 = pCrit * pDh;
+
+            if (w0 > 0) AllocatePortion(hit.Amount * w0, includeCrit: false, includeDh: false);
+            if (w1 > 0) AllocatePortion(hit.Amount * w1, includeCrit: true, includeDh: false);
+            if (w2 > 0) AllocatePortion(hit.Amount * w2, includeCrit: false, includeDh: true);
+            if (w3 > 0) AllocatePortion(hit.Amount * w3, includeCrit: true, includeDh: true);
         }
 
         foreach (var tick in this.dotTicks)
@@ -274,76 +330,68 @@ internal sealed class RdpsCalculator
 
             var attackerSummary = Get(tick.Attacker);
 
-            var totalMult = 1.0;
-            var sumLog = 0.0;
-            foreach (var b in buffs)
-            {
-                if (b.FlatPct <= 0) continue;
-                var factor = 1.0 + b.FlatPct;
-                totalMult *= factor;
-                sumLog += Math.Log(factor);
-            }
-
-            var afterPct = tick.Amount / totalMult;
-            var flatBonus = tick.Amount - afterPct;
-
-            if (flatBonus > 0 && sumLog > 0)
-            {
-                foreach (var b in buffs)
-                {
-                    if (b.FlatPct <= 0) continue;
-                    var share = flatBonus * (Math.Log(1.0 + b.FlatPct) / sumLog);
-                    Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, share);
-                }
-            }
-
+            var flatMult = 1.0;
+            var sumFlatLog = 0.0;
             var sumDc = 0.0;
             var sumDd = 0.0;
             foreach (var b in buffs)
             {
+                if (b.FlatPct > 0)
+                {
+                    var factor = 1.0 + b.FlatPct;
+                    flatMult *= factor;
+                    sumFlatLog += Math.Log(factor);
+                }
                 sumDc += b.CritPct;
                 sumDd += b.DirectHitPct;
             }
 
-            if (sumDc > 0 || sumDd > 0)
+            var cu = baseCrit.GetValueOrDefault(tick.Attacker, 0.20);
+            var du = baseDh.GetValueOrDefault(tick.Attacker, 0.15);
+            var critMult = Math.Max(1.40, cu + 1.35);
+
+            var cb = Math.Min(1.0, cu + sumDc);
+            var db = Math.Min(1.0, du + sumDd);
+
+            var critFactor = sumDc > 0 ? (1.0 + (critMult - 1.0) * cb) / (1.0 + (critMult - 1.0) * cu) : 1.0;
+            var dhFactor = sumDd > 0 ? (1.0 + 0.25 * db) / (1.0 + 0.25 * du) : 1.0;
+
+            var combined = flatMult * critFactor * dhFactor;
+            if (combined <= 1.0000001) continue;
+
+            var logCrit = critFactor > 1.0 ? Math.Log(critFactor) : 0.0;
+            var logDh = dhFactor > 1.0 ? Math.Log(dhFactor) : 0.0;
+            var totalLog = sumFlatLog + logCrit + logDh;
+            if (totalLog <= 0) continue;
+
+            var totalBonus = tick.Amount * (1.0 - (1.0 / combined));
+
+            if (sumFlatLog > 0)
             {
-                var cu = baseCrit.GetValueOrDefault(tick.Attacker, 0.20);
-                var du = baseDh.GetValueOrDefault(tick.Attacker, 0.15);
-                var critMult = Math.Max(1.40, cu + 1.35);
-
-                var cb = Math.Min(1.0, cu + sumDc);
-                var db = Math.Min(1.0, du + sumDd);
-
-                var critFactor = (1.0 + (critMult - 1.0) * cb) / (1.0 + (critMult - 1.0) * cu);
-                var dhFactor = (1.0 + 0.25 * db) / (1.0 + 0.25 * du);
-                var combined = critFactor * dhFactor;
-                var rateBonus = afterPct * (1.0 - (1.0 / combined));
-
-                var logCrit = Math.Log(critFactor);
-                var logDh = Math.Log(dhFactor);
-                var sumRateLog = logCrit + logDh;
-
-                if (rateBonus > 0 && sumRateLog > 0)
+                foreach (var b in buffs)
                 {
-                    if (sumDc > 0 && logCrit > 0)
-                    {
-                        var critCredit = rateBonus * (logCrit / sumRateLog);
-                        foreach (var b in buffs)
-                        {
-                            if (b.CritPct <= 0) continue;
-                            Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, critCredit * (b.CritPct / sumDc));
-                        }
-                    }
+                    if (b.FlatPct <= 0) continue;
+                    Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, totalBonus * (Math.Log(1.0 + b.FlatPct) / totalLog));
+                }
+            }
 
-                    if (sumDd > 0 && logDh > 0)
-                    {
-                        var dhCredit = rateBonus * (logDh / sumRateLog);
-                        foreach (var b in buffs)
-                        {
-                            if (b.DirectHitPct <= 0) continue;
-                            Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, dhCredit * (b.DirectHitPct / sumDd));
-                        }
-                    }
+            if (sumDc > 0 && logCrit > 0)
+            {
+                var critCredit = totalBonus * (logCrit / totalLog);
+                foreach (var b in buffs)
+                {
+                    if (b.CritPct <= 0) continue;
+                    Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, critCredit * (b.CritPct / sumDc));
+                }
+            }
+
+            if (sumDd > 0 && logDh > 0)
+            {
+                var dhCredit = totalBonus * (logDh / totalLog);
+                foreach (var b in buffs)
+                {
+                    if (b.DirectHitPct <= 0) continue;
+                    Transfer(attackerSummary, Get(b.Source), tick.Attacker, b.Name, dhCredit * (b.DirectHitPct / sumDd));
                 }
             }
         }
