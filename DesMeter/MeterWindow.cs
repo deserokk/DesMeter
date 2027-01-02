@@ -7,6 +7,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Interface;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
 
 namespace DesMeter;
@@ -199,28 +200,8 @@ internal sealed class MeterWindow : Window
             MaximumSize = new Vector2(900, 900),
         };
 
-        if (this.nextSize is { } wantedSize)
-        {
-            this.Size = wantedSize;
-            this.SizeCondition = ImGuiCond.Always;
-            this.nextSize = null;
-        }
-        else
-        {
-
-            this.SizeCondition = ImGuiCond.FirstUseEver;
-        }
-
-        if (this.nextPos is { } wantedPos)
-        {
-            this.Position = wantedPos;
-            this.PositionCondition = ImGuiCond.Always;
-            this.nextPos = null;
-        }
-        else
-        {
-            this.Position = null;
-        }
+        this.SizeCondition = ImGuiCond.FirstUseEver;
+        this.Position = null;
 
         var body = this.Settings.Background;
         var bare = body.W <= 0.02f;
@@ -244,6 +225,17 @@ internal sealed class MeterWindow : Window
 
     public override void Draw()
     {
+
+        if (this.nextSize is { } wantedSize)
+        {
+            ImGui.SetWindowSize(wantedSize);
+            this.nextSize = null;
+        }
+        if (this.nextPos is { } wantedPos)
+        {
+            ImGui.SetWindowPos(wantedPos);
+            this.nextPos = null;
+        }
 
         ImGui.SetWindowFontScale(this.Settings.FontScale);
 
@@ -389,9 +381,10 @@ internal sealed class MeterWindow : Window
         {
             var delta = ImGui.GetIO().MouseDelta;
             var bottom = pos.Y + size.Y;
+            var gScale = MathF.Max(0.5f, ImGuiHelpers.GlobalScale);
 
-            var width = Math.Max(size.X + delta.X, MinWidth);
-            var height = Math.Max(size.Y - delta.Y, MinHeight);
+            var width = Math.Clamp(size.X + delta.X, MinWidth * gScale, 900f * gScale);
+            var height = Math.Clamp(size.Y - delta.Y, MinHeight * gScale, 900f * gScale);
 
             this.nextSize = new Vector2(width, height);
             this.nextPos = new Vector2(pos.X, bottom - height);
@@ -442,6 +435,7 @@ internal sealed class MeterWindow : Window
 
         float height;
 
+        var gScale = MathF.Max(0.5f, ImGuiHelpers.GlobalScale);
         if (!this.Settings.Collapsed)
         {
             this.Settings.ExpandedHeight = size.Y;
@@ -449,7 +443,8 @@ internal sealed class MeterWindow : Window
         }
         else
         {
-            height = Math.Max(MinHeight, this.Settings.ExpandedHeight > 0 ? this.Settings.ExpandedHeight : 180f);
+            height = Math.Clamp(this.Settings.ExpandedHeight > 0 ? this.Settings.ExpandedHeight : 180f * gScale,
+                                MinHeight * gScale, 900f * gScale);
         }
 
         this.Settings.Collapsed = !this.Settings.Collapsed;
