@@ -43,6 +43,8 @@ internal sealed class MeterWindow : Window
     private Snapshot? viewOf;
     private Metric viewMetric;
     private bool viewPets, viewShowLb, viewCountLb, viewTeams, viewRdpsReady, viewAnon;
+    private bool draggingGrip;
+    private Vector2 dragStartMouse, dragAnchorPos, dragAnchorSize;
     private float viewBrightness;
     private double viewMax, viewDenominator, viewRate;
 
@@ -190,7 +192,7 @@ internal sealed class MeterWindow : Window
         var clickThrough = this.Settings.ClickThroughInCombat && Plugin.Condition[ConditionFlag.InCombat] && !TestBars.Active;
 
         this.Flags = BaseFlags
-                   | (this.Settings.Locked || clickThrough ? ImGuiWindowFlags.NoMove : ImGuiWindowFlags.None)
+                   | (this.Settings.Locked || clickThrough || this.draggingGrip ? ImGuiWindowFlags.NoMove : ImGuiWindowFlags.None)
                    | (this.Settings.Locked || ownGrip || folded || clickThrough ? ImGuiWindowFlags.NoResize : ImGuiWindowFlags.None)
                    | (clickThrough ? ImGuiWindowFlags.NoMouseInputs : ImGuiWindowFlags.None);
 
@@ -242,6 +244,7 @@ internal sealed class MeterWindow : Window
         if (this.Settings.Background.W > 0.02f) this.DrawSheen();
 
         if (this.Settings.GrowUpward && !this.Settings.Locked && !this.Settings.Collapsed) this.DrawTopGrip();
+        else this.draggingGrip = false;
 
         if (this.Settings.Collapsed) this.panel = Panel.None;
         else this.HandleRightClick();
@@ -377,17 +380,26 @@ internal sealed class MeterWindow : Window
         var hot = active || ImGui.IsItemHovered();
         ImGui.SetCursorScreenPos(cursor);
 
+        if (ImGui.IsItemActivated())
+        {
+            this.dragStartMouse = ImGui.GetIO().MousePos;
+            this.dragAnchorPos = pos;
+            this.dragAnchorSize = size;
+        }
+
+        this.draggingGrip = active;
+
         if (active)
         {
-            var delta = ImGui.GetIO().MouseDelta;
-            var bottom = pos.Y + size.Y;
+            var totalDelta = ImGui.GetIO().MousePos - this.dragStartMouse;
+            var anchorBottom = this.dragAnchorPos.Y + this.dragAnchorSize.Y;
             var gScale = MathF.Max(0.5f, ImGuiHelpers.GlobalScale);
 
-            var width = Math.Clamp(size.X + delta.X, MinWidth * gScale, 900f * gScale);
-            var height = Math.Clamp(size.Y - delta.Y, MinHeight * gScale, 900f * gScale);
+            var width = Math.Clamp(this.dragAnchorSize.X + totalDelta.X, MinWidth * gScale, 900f * gScale);
+            var height = Math.Clamp(this.dragAnchorSize.Y - totalDelta.Y, MinHeight * gScale, 900f * gScale);
 
             this.nextSize = new Vector2(width, height);
-            this.nextPos = new Vector2(pos.X, bottom - height);
+            this.nextPos = new Vector2(this.dragAnchorPos.X, anchorBottom - height);
         }
 
         var colour = ImGui.GetColorU32(hot ? ImGuiCol.ResizeGripHovered : ImGuiCol.ResizeGrip);
